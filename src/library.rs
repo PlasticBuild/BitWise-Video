@@ -370,13 +370,13 @@ pub unsafe fn select(index: Option<usize>) {
     live::TOP = 0;
 }
 fn hevc(j: &Job) -> bool {
-    matches!(j.codec.as_str(), "H.265" | "NVENC" | "HEVC")
+    matches!(j.codec.as_str(), "H.265" | "NVENC" | "HEVC") || j.codec.starts_with("HEVC ")
 }
 fn incompatible(j: &Job, target: usize) -> bool {
     included(j)
         && match target {
             1 => hevc(j),
-            2 => j.codec == "AV1",
+            2 => j.codec == "AV1" || j.codec.starts_with("AV1 "),
             _ => false,
         }
 }
@@ -392,7 +392,7 @@ pub unsafe fn folders(c: &Canvas, d: &Data, v: View) -> bool {
             .or_insert((p, 0usize, 0u64, 0, 0));
         row.1 += 1;
         row.2 += j.after;
-        if j.codec == "AV1" {
+        if j.codec == "AV1" || j.codec.starts_with("AV1 ") {
             row.3 += 1
         } else if hevc(j) {
             row.4 += 1

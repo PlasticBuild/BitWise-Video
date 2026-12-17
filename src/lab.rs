@@ -381,32 +381,92 @@ pub fn bench() -> R<String> {
         "Local benchmark   /   720p60   /   2 seconds, 3000 kbps target\n{}\n",
         hardware()
     );
-    let mut scores = vec![];
-    for i in 1..=3 {
-        stage(format!("Benchmarking {}", CODECS[i]));
-        let t = Temp(format!("{}.{}.mp4", f.0, i));
-        let start = Instant::now();
-        if let Err(e) = encode(&f.0, &t.0, &Opt::default(), i, 3000, false, None) {
-            out += &format!("{} unavailable: {e}\n", CODECS[i]);
-            continue;
-        }
-        let secs = start.elapsed().as_secs_f64();
-        let q = score(&f.0, &t.0, 0.5, 0.5)?;
-        let bytes = fs::metadata(&t.0)?.len();
+    let depth = state().lock().unwrap().d.opt.depth;
+    #[cfg(target_arch = "x86_64")]
+    {
+        let vector = if std::is_x86_feature_detected!("avx512f") {
+            "AVX-512F"
+        } else if std::is_x86_feature_detected!("avx2") {
+            "AVX2"
+        } else if std::is_x86_feature_detected!("avx") {
+            "AVX"
+        } else {
+            "SSE2"
+        };
         out += &format!(
-            "{}    {:.1} fps   {:.2} VMAF   {}\n",
-            CODECS[i],
-            120. / secs,
-            q,
-            size(bytes)
+            "CPU capabilities   /   {vector}   /   {} logical processors available\n",
+            thread::available_parallelism().map_or(1, |n| n.get())
         );
-        scores.push((i, secs, q, bytes))
     }
+    out += "AV1 uses SVT-AV1 on the CPU. The encoder selects compatible instructions at runtime.\n";
+    out += &format!(
+        "Testing {depth}-bit output. GPU modes require a verified sample at this depth.\n"
+    );
+    let mut mask = 0u32;
+    let mut scores = vec![];
+    for (i, speed) in (1..CODECS.len()).map(|i| (i, 1)).chain([(1, 0), (2, 0)]) {
+        wait()?;
+        let label = format!(
+            "{} {}",
+            CODECS[i],
+            if speed == 0 { "Fast" } else { "Balanced" }
+        );
+        stage(format!("Benchmarking {label}"));
+        let t = Temp(format!("{}.{}-{}.mp4", f.0, i, speed));
+        let opt = Opt {
+            depth,
+            speed,
+            ..Default::default()
+        };
+        let result = (|| -> R<(f64, f64, u64)> {
+            let start = Instant::now();
+            encode(&f.0, &t.0, &opt, i, 3000, false, None)?;
+            let elapsed = start.elapsed().as_secs_f64();
+            let meta = probe(&t.0, true)?;
+            let v = video(&meta)?;
+            if v["nb_read_frames"] != "120" || !matches_output(v, i, depth) {
+                return Err("Unexpected output format or frames".into());
+            }
+            let q = score(&f.0, &t.0, 0.5, 0.5)?;
+            Ok((elapsed, q, fs::metadata(&t.0)?.len()))
+        })();
+        match result {
+            Ok((secs, q, bytes)) => {
+                if i >= 3 {
+                    mask |= hardware_bit(i, depth);
+                }
+                out += &format!(
+                    "{label}    {:.1} fps   {q:.2} VMAF   {}\n",
+                    120. / secs,
+                    size(bytes)
+                );
+                scores.push((label, secs, q, bytes));
+            }
+            Err(e) => {
+                out += &format!(
+                    "{label} unavailable: {}\n",
+                    e.to_string()
+                        .lines()
+                        .next()
+                        .unwrap_or("test failed")
+                        .chars()
+                        .take(100)
+                        .collect::<String>()
+                );
+            }
+        }
+    }
+    wait()?;
     if let Some(b) = scores.iter().filter(|x| x.2 >= 90.).min_by_key(|x| x.3) {
-        out += &format!("Smallest synthetic result at VMAF 90+   {}\n", CODECS[b.0])
+        out += &format!("Smallest synthetic result at VMAF 90+   {}\n", b.0)
     }
     if let Some(b) = scores.iter().min_by(|x, y| x.1.total_cmp(&y.1)) {
-        out += &format!("Fastest   {}\n", CODECS[b.0])
+        out += &format!("Fastest   {}\n", b.0)
+    }
+    {
+        let mut s = state().lock().unwrap();
+        let depth_mask = (3..CODECS.len()).fold(0, |a, i| a | hardware_bit(i, depth));
+        s.d.encoders = (s.d.encoders & !depth_mask) | mask | 1;
     }
     fs::write(home().join("Benchmark.txt"), &out)?;
     Ok(out)

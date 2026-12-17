@@ -3,6 +3,10 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 #[derive(Default, Clone)]
 pub struct Meter {
+    pub forecast: Option<(u64, u64)>,
+    pub work: f64,
+    pub verify_at: Option<f64>,
+    tick: Option<Instant>,
     pub time: f64,
     pub duration: f64,
     pub speed: f64,
@@ -20,10 +24,16 @@ pub fn meter() -> &'static Mutex<Meter> {
     METER.get_or_init(|| Mutex::new(Meter::default()))
 }
 pub fn reset() {
-    *meter().lock().unwrap() = Meter::default()
+    *meter().lock().unwrap() = Meter {
+        tick: Some(Instant::now()),
+        ..Default::default()
+    }
 }
 pub fn start(j: &Job, rate: u32) {
+    let bounds = forecast(j, &state().lock().unwrap().d.jobs);
     let mut m = meter().lock().unwrap();
+    m.forecast = bounds;
+    m.verify_at = None;
     m.rate = rate;
     m.codec = j.codec.clone();
     m.time = 0.;
@@ -71,6 +81,148 @@ fn stamp(n: f64) -> String {
     let s = n as u64;
     format!("{:02}:{:02}", s / 60, s % 60)
 }
+pub fn tick_work(running: bool) {
+    let mut m = meter().lock().unwrap();
+    let now = Instant::now();
+    if let Some(last) = m.tick.replace(now) {
+        if running {
+            m.work += now.duration_since(last).as_secs_f64();
+        }
+    }
+}
+fn median(values: &mut [f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    let half = values.len() / 2;
+    Some(*values.select_nth_unstable_by(half, f64::total_cmp).1)
+}
+fn remaining(s: &State, m: &Meter) -> (Option<f64>, Option<f64>) {
+    let active = s.active.and_then(|i| s.d.jobs.get(i));
+    let mut waiting = s.d.jobs.iter().filter(|j| j.status == "Queued");
+    let Some(target) = active.or_else(|| waiting.clone().next()) else {
+        return (None, None);
+    };
+    let mut past: Vec<_> =
+        s.d.jobs
+            .iter()
+            .filter(|j| done(j) && j.seconds > 0. && j.elapsed > 0 && j.action == target.action)
+            .collect();
+    past.sort_unstable_by_key(|j| {
+        (
+            j.opt.codec != target.opt.codec,
+            j.opt.speed != target.opt.speed,
+            std::cmp::Reverse(j.time),
+        )
+    });
+    past.truncate(15);
+    let mut totals = vec![];
+    let mut rates = vec![];
+    let mut checks = vec![];
+    for j in past {
+        let t = if j.work_seconds > 0. {
+            j.work_seconds
+        } else {
+            j.elapsed as f64
+        };
+        totals.push(t);
+        rates.push(t / j.seconds);
+        if j.verify_seconds > 0. {
+            checks.push(j.verify_seconds / j.seconds)
+        }
+    }
+    let typical = median(&mut totals);
+    let rate = median(&mut rates);
+    let full = if m.duration > 0. {
+        rate.map(|r| r * m.duration)
+    } else {
+        typical
+    };
+    let verify = median(&mut checks)
+        .map(|r| r * m.duration)
+        .unwrap_or_else(|| full.unwrap_or(m.duration) * 0.18);
+    let current = active.and_then(|_| {
+        if let Some(start) = m.verify_at {
+            Some((verify - (m.work - start)).max(1.))
+        } else if s.stage.starts_with("Encoding") && m.speed > 0. && m.duration > 0. {
+            Some(((m.duration - m.time).max(0.) / m.speed + verify).max(1.))
+        } else {
+            full.map(|n| (n - m.work).max(1.))
+        }
+    });
+    if active.is_some() && current.is_none() {
+        return (None, None);
+    }
+    let fallback = typical.or_else(|| current.map(|n| n + m.work));
+    let queue = waiting.try_fold(current.unwrap_or(0.), |sum, j| {
+        let cost = if j.seconds > 0. {
+            rate.map(|r| r * j.seconds).or(fallback)
+        } else {
+            fallback
+        };
+        cost.map(|t| sum + t)
+    });
+    (current, queue)
+}
+fn eta_time(n: Option<f64>) -> String {
+    let Some(n) = n else {
+        return "Learning…".into();
+    };
+    let sec = n.ceil().max(1.) as u64;
+    if sec >= 86400 {
+        format!("{}d {}h", sec / 86400, sec % 86400 / 3600)
+    } else if sec >= 3600 {
+        format!("{}h {:02}m", sec / 3600, sec % 3600 / 60)
+    } else if sec >= 60 {
+        format!("{}m {:02}s", sec / 60, sec % 60)
+    } else {
+        format!("{sec}s")
+    }
+}
+pub fn eta(s: &State, m: &Meter, held: bool) -> String {
+    if held {
+        return "Estimates paused".into();
+    }
+    let (current, queue) = remaining(s, m);
+    if s.active.is_none() {
+        return format!("Queue ~{}", eta_time(queue));
+    }
+    format!(
+        "Clip ~{}    ·    Queue ~{}",
+        eta_time(current),
+        eta_time(queue)
+    )
+}
+#[test]
+fn queue_includes_active_once() {
+    let mut s = State::default();
+    let mut j = Job::default();
+    j.status = "Replaced".into();
+    j.action = "Convert".into();
+    j.seconds = 60.;
+    j.elapsed = 120;
+    j.verify_seconds = 12.;
+    s.d.jobs.push(j.clone());
+    j.status = "Running".into();
+    s.d.jobs.push(j.clone());
+    s.active = Some(1);
+    j.status = "Queued".into();
+    j.seconds = 0.;
+    s.d.jobs.push(j);
+    s.stage = "Encoding".into();
+    let mut m = Meter {
+        duration: 60.,
+        time: 40.,
+        speed: 2.,
+        ..Default::default()
+    };
+    assert_eq!(remaining(&s, &m), (Some(22.), Some(142.)));
+    m.verify_at = Some(50.);
+    m.work = 55.;
+    assert_eq!(remaining(&s, &m), (Some(7.), Some(127.)));
+    assert!(eta(&s, &m, true).contains("paused"));
+    assert_eq!(eta_time(Some(3700.)), "1h 01m");
+}
 pub fn percent(m: &Meter) -> i32 {
     ((m.time / m.duration.max(0.001) * 100.).clamp(0., 100.)) as i32
 }
@@ -82,6 +234,18 @@ struct Cache {
 static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
 fn cache() -> &'static Mutex<Cache> {
     CACHE.get_or_init(|| Mutex::new(Cache::default()))
+}
+fn cache_limit() -> usize {
+    if HIGH_RAM.load(SeqCst) {
+        4
+    } else if BUDGET.load(SeqCst) > 0 {
+        24
+    } else {
+        96
+    }
+}
+pub fn trim_cache() {
+    cache().lock().unwrap().images.truncate(cache_limit());
 }
 pub fn clear_requests() {
     cache().lock().unwrap().wanted.clear()
@@ -212,7 +376,7 @@ unsafe fn target_preview(h: HWND, id: i32, mx: i32, my: i32) {
         (10, 1000000..=1999999) => id - 1000000,
         _ => -1,
     };
-    let source = if index >= 0 && !DRAG && !blocked() {
+    let source = if index >= 0 && !DRAG && !blocked() && !HIGH_RAM.load(SeqCst) {
         let s = state().lock().unwrap();
         s.d.jobs
             .get(index as usize)
@@ -257,7 +421,7 @@ fn preview_request() -> Option<(String, Instant, Option<f64>, f64)> {
     Some((p.path.clone(), p.token, p.cursor, p.seconds))
 }
 fn cancelled(token: Instant) -> bool {
-    if EXIT.load(SeqCst) || blocked() {
+    if EXIT.load(SeqCst) || blocked() || HIGH_RAM.load(SeqCst) {
         return true;
     }
     let slot = PREVIEW.lock().unwrap();
@@ -416,7 +580,7 @@ fn preview_scrubbing() {
 pub fn fetch() {
     while !EXIT.load(SeqCst) {
         thread::sleep(Duration::from_millis(130));
-        if blocked() {
+        if blocked() || HIGH_RAM.load(SeqCst) {
             continue;
         }
         let item = {
@@ -485,7 +649,7 @@ pub fn fetch() {
             }
             pixels = read.join().unwrap_or_default();
         }
-        if blocked() {
+        if blocked() || HIGH_RAM.load(SeqCst) {
             continue;
         }
         let mut t = cache().lock().unwrap();
@@ -494,7 +658,7 @@ pub fn fetch() {
             t.images.retain(|(key, _)| !key.ends_with("@large"));
         }
         t.images.push_front((k, pixels));
-        t.images.truncate(96);
+        t.images.truncate(cache_limit());
     }
 }
 pub unsafe fn picture(c: &Canvas, j: &Job, x: i32, y: i32, width: i32, height: i32, sec: u32) {
@@ -506,7 +670,7 @@ pub unsafe fn picture(c: &Canvas, j: &Job, x: i32, y: i32, width: i32, height: i
     );
     let mut t = cache().lock().unwrap();
     let exact = t.images.iter().position(|(k, _)| k == &key);
-    if exact.is_none() && !t.wanted.iter().any(|v| v.0 == key) {
+    if !HIGH_RAM.load(SeqCst) && exact.is_none() && !t.wanted.iter().any(|v| v.0 == key) {
         t.wanted
             .insert(0, (key, thumbnail_source(j).to_owned(), sec))
     }
@@ -1192,32 +1356,96 @@ pub unsafe fn queue_page(c: &Canvas, s: &State, view: View) {
     }
 }
 
+// Freeze one forecast per encode. FFmpeg writes buffered chunks, so dividing
+// bytes written by elapsed media time produces a misleading rising estimate.
+fn forecast(j: &Job, history: &[Job]) -> Option<(u64, u64)> {
+    if j.predicted == 0 {
+        return None;
+    }
+    let mut ratios: Vec<_> = history
+        .iter()
+        .filter(|h| {
+            done(h)
+                && h.predicted > 0
+                && h.after > 0
+                && h.codec == j.codec
+                && h.opt.profile == j.opt.profile
+                && h.opt.speed == j.opt.speed
+                && h.opt.depth == j.opt.depth
+                && h.opt.audio == j.opt.audio
+                && h.opt.crf == j.opt.crf
+        })
+        .collect();
+    ratios.sort_unstable_by_key(|h| std::cmp::Reverse(h.time));
+    let mut factors: Vec<_> = ratios
+        .iter()
+        .take(40)
+        .map(|h| h.after as f64 / h.predicted as f64)
+        .collect();
+    factors.sort_unstable_by(f64::total_cmp);
+    let n = factors.len();
+    let (lo, hi) = if n >= 8 {
+        let center = factors[n / 2];
+        (
+            (factors[n / 10] - 0.02).min(center * 0.92).max(0.01),
+            (factors[n - 1 - n / 10] + 0.02).max(center * 1.08),
+        )
+    } else if j.opt.crf > 0 {
+        (0.75, 1.25)
+    } else {
+        (0.90, 1.10)
+    };
+    Some((
+        (j.predicted as f64 * lo).floor() as u64,
+        (j.predicted as f64 * hi).ceil() as u64,
+    ))
+}
+fn range_text((low, high): (u64, u64), src: u64) -> String {
+    let (divisor, unit) = if high >= 1_000_000_000 {
+        (1e9, "GB")
+    } else if high >= 1_000_000 {
+        (1e6, "MB")
+    } else {
+        (1e3, "KB")
+    };
+    let (lo, hi) = (low as f64 / divisor, high as f64 / divisor);
+    let text = if lo < 10. {
+        format!(
+            "{:.1}–{:.1}",
+            (lo * 10.).floor() / 10.,
+            (hi * 10.).ceil() / 10.
+        )
+    } else {
+        format!("{:.0}–{:.0}", lo.floor(), hi.ceil())
+    };
+    format!(
+        "Est. final   {text} {unit}   •   {:.0}–{:.0}% of original",
+        (low as f64 * 100. / src as f64).floor(),
+        (high as f64 * 100. / src as f64).ceil()
+    )
+}
 fn size_lines(m: &Meter, done: bool) -> (String, String) {
     if m.src == 0 {
         return ("Reading source size…".into(), String::new());
     }
-    if m.bytes == 0 {
-        return (
-            format!("Original   {}", size(m.src)),
-            "Waiting for output…".into(),
-        );
-    }
-    let ratio = m.bytes as f64 * 100. / m.src as f64;
-    let actual = format!(
-        "{} of {}   •   {:.1}% of original",
-        size(m.bytes),
-        size(m.src),
-        ratio
-    );
+    let actual = if m.bytes == 0 {
+        format!("Original   {}", size(m.src))
+    } else {
+        format!(
+            "{} of {}   •   {:.1}% of original",
+            size(m.bytes),
+            size(m.src),
+            m.bytes as f64 * 100. / m.src as f64
+        )
+    };
     let estimate = if done {
         "Encoded size   •   checking quality".into()
-    } else if m.duration > 0. && m.time >= m.duration * 0.05 && m.time > 0. {
-        let predicted = m.bytes as f64 * (m.duration / m.time).max(1.);
-        format!(
-            "Est. final   {}   •   {:.1}% of original",
-            size(predicted as u64),
-            predicted * 100. / m.src as f64
-        )
+    } else if let Some(bounds) = m.forecast {
+        if m.bytes > bounds.1 {
+            "Above estimated range   •   awaiting final size".into()
+        } else {
+            range_text(bounds, m.src)
+        }
     } else {
         "Estimating final size…".into()
     };
@@ -1225,17 +1453,32 @@ fn size_lines(m: &Meter, done: bool) -> (String, String) {
 }
 #[test]
 fn output_size_ratio() {
+    let mut j = Job {
+        predicted: 35_000_000,
+        after: 34_000_000,
+        status: "Saved".into(),
+        ..Default::default()
+    };
+    let history = vec![j.clone(); 12];
     let mut m = Meter {
-        src: 1000,
-        bytes: 250,
-        time: 30.,
+        src: 100_000_000,
+        forecast: forecast(&j, &history),
         duration: 60.,
         ..Default::default()
     };
-    let (written, estimate) = size_lines(&m, false);
-    assert!(written.contains("25.0%") && estimate.contains("50.0%"));
-    m.bytes = 1100;
-    assert!(size_lines(&m, true).0.contains("110.0%"));
+    let initial = size_lines(&m, false).1;
+    assert!(initial.contains("31–37%"), "{initial}");
+    for (time, bytes) in [(5., 1_500_000), (30., 15_000_000), (59., 34_000_000)] {
+        m.bytes = bytes;
+        m.time = time;
+        assert_eq!(size_lines(&m, false).1, initial);
+    }
+    assert!(size_lines(&m, false).0.contains("34.0%"));
+    m.bytes = 42_000_000;
+    assert!(size_lines(&m, false).1.contains("Above"));
+    assert!(size_lines(&m, true).1.contains("checking"));
+    j.predicted = 0;
+    assert!(forecast(&j, &history).is_none());
     m.src = 0;
     assert!(!size_lines(&m, false).0.contains('%'));
 }
@@ -1292,25 +1535,19 @@ pub unsafe fn convert(c: &Canvas, s: &State, v: View) {
         c.text(632 + dx, 230 + offset, 372, 15, FG, &s.stage, true);
         let label = if encoding {
             format!(
-                "{} / {}   •   {:.1} fps   •   {:.2}×",
+                "{} / {}   •   {:.1} fps   •   {:.2}×   •   Frame {}",
                 stamp(m.time),
                 stamp(m.duration),
                 m.fps,
-                m.speed
+                m.speed,
+                m.frame
             )
         } else {
             profile(&j.opt)
         };
         c.text(632 + dx, 262 + offset, 371, 14, DIM, &label, false);
-        let eta = if encoding && m.speed > 0. && !paused {
-            format!(
-                "~{} left to encode",
-                stamp((m.duration - m.time).max(0.) / m.speed)
-            )
-        } else {
-            "".into()
-        };
-        c.text(632 + dx, 292 + offset, 375, 14, MINT, &eta, true);
+        let estimate_time = eta(s, &m, paused);
+        c.text(632 + dx, 292 + offset, 380, 14, MINT, &estimate_time, true);
         let mut marks = vec![0; 52];
         let max = m.trail.iter().copied().fold(1f64, f64::max);
         for (i, &v) in m.trail.iter().rev().enumerate() {
@@ -1329,17 +1566,6 @@ pub unsafe fn convert(c: &Canvas, s: &State, v: View) {
         let (actual, estimate) = size_lines(&m, validating);
         c.text(632 + dx, 318 + offset, 380, 15, FG, &actual, true);
         c.text(632 + dx, 343 + offset, 380, 14, DIM, &estimate, false);
-        if m.frame > 0 {
-            c.text(
-                852 + dx,
-                292 + offset,
-                153,
-                14,
-                DIM,
-                &format!("Frame {}", m.frame),
-                false,
-            );
-        }
         for (i, title) in ["Analyze", "Encode", "Verify"].iter().enumerate() {
             let x = 256 + i as i32 * (254 + dx / 3);
             c.rect(x, 379 + dy, 241 + dx / 3, 7, LINE, 6);
@@ -1374,7 +1600,11 @@ pub unsafe fn convert(c: &Canvas, s: &State, v: View) {
             )
         }
     } else {
-        c.text(266, 165, 700, 26, FG, "Ready for your next recording", true);
+        if s.d.jobs.iter().any(|j| j.status == "Queued") {
+            c.text(266, 165, 700, 26, MINT, &eta(s, &m, paused), true);
+        } else {
+            c.text(266, 165, 700, 26, FG, "Ready for your next recording", true);
+        }
         c.text(
             266,
             218,

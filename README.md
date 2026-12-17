@@ -4,7 +4,9 @@
 
 [**Download for Windows x64**](https://github.com/PlasticBuild/BitWise-Video/releases/latest) · [Setup](#setup) · [SteelSeries Moments walkthrough](#steelseries-moments-walkthrough) · [Donate on Ko-fi](https://ko-fi.com/plasticbuild)
 
-![Live conversion with source preview, progress, speed, estimated size and verification stages](docs/convert.png)
+**New in [0.4.0](https://github.com/PlasticBuild/BitWise-Video/releases/tag/v0.4.0)** · See how long the current clip and the full queue should take. Compare a steady final size range with bytes written so far. [Test your PC’s encoders](#choosing-an-encoder-on-your-pc) or [set a RAM target](#memory-and-time-estimates).
+
+![Live conversion with clip and queue time estimates, predicted size range and verification stages](docs/convert.png)
 
 *These screenshots show the Windows app with illustrated demo clips and sample numbers. Savings depend on your recordings and settings.*
 
@@ -12,7 +14,7 @@
 
 A recording that looks great during a match can be expensive to keep forever. If your Moments clips are high-bitrate H.264 files, a second encode with AV1 or H.265 may use considerably less space. The MP4 extension alone doesn't tell you the codec or whether conversion is worthwhile. Already compact recordings may be best left alone.
 
-For example, 100 one-minute clips averaging 20 Mbps take up about **15 GB**. If your test exports average 8 Mbps including audio, the same hour and 40 minutes would take about **6 GB**. That's **9 GB smaller**. This is bitrate arithmetic, not a benchmark.
+For example, 100 one-minute clips averaging 20 Mbps take up about **15 GB**. If your test exports average 8 Mbps including audio, the same hour and 40 minutes would take about **6 GB**. That's **9 GB smaller**. These numbers are an example based on bitrate.
 
 1. **Pick a difficult clip.** Try a Call of Duty firefight with a fast camera turn, smoke, small HUD text and team chat.
 2. **Test both codecs.** In **Convert → Settings**, choose Gameplay or Competitive FPS, Smart video, Copy audio and Keep original. Run **Analyze only** and check the sample scores in History.
@@ -49,14 +51,14 @@ For example, 100 one-minute clips averaging 20 Mbps take up about **15 GB**. If 
 
 **Resize the workspace.** The sidebar stays open at 1,060 logical pixels or wider. In a narrow window, the icons stay clickable. Hover over the sidebar for 250 ms or click the F9 button below the logo to open the full menu until the pointer leaves. F9 also works on the keyboard. Click the logo to open About. The queue and Library show more columns and rows when space allows.
 
-**Standardize a folder.** Open Library, choose the folder and select Recompress. Select AV1 or H.265 to queue only videos encoded with the other codec. NVENC HEVC counts as H.265. Originals stay in place. The app skips existing destinations and applies its quality and minimum savings checks. Some clips may have no smaller acceptable export.
+**Standardize a folder.** Open Library, choose the folder and select Recompress. Select AV1 or H.265 to queue only videos encoded with the other codec. The library groups CPU and GPU exports by their video format. Originals stay in place. The app skips existing destinations and applies its quality and minimum savings checks. Some clips may have no smaller acceptable export.
 
 **Changing a preset during conversion restarts the active encode** if it hasn't begun committing the output. The footer preset also updates queued videos and new manual jobs. Folder rules have independent presets for incoming files.
 
 
 ## Interface
 
-**Compact navigation** appears below 940 logical pixels of window width. Above that threshold the full sidebar stays visible. Hover over the icons for 250 ms, click the F9 button or press F9. If your pointer slips outside, you have 100 ms to move back before the menu starts closing. Page changes use a short fade and upward motion. BitWise respects the Windows animation preference.
+**Compact navigation** appears below 940 logical pixels of window width. At or above that threshold the full sidebar stays visible. Hover over the icons for 250 ms, click the F9 button or press F9. If your pointer slips outside, you have 100 ms to move back before the menu starts closing. Page changes use a short fade and upward motion. BitWise respects the Windows animation preference.
 
 | Compact queue | Expanded menu |
 | --- | --- |
@@ -72,10 +74,30 @@ For example, 100 one-minute clips averaging 20 Mbps take up about **15 GB**. If 
 </details>
 
 
-- **Convert → Live** shows a sampled source image, frame number, encoder throughput, media time, speed, estimated encoding time remaining, bytes written and progress. Analysis and verification are separate stages. A completed encode still has to pass verification before replacement.
+- **Convert → Live** shows a sampled source image, frame number, encoder throughput, media time, speed, estimated clip and queue times, bytes written and progress. Analysis and verification are separate stages. A completed encode still has to pass verification before replacement.
 - **Job queue** displays actual video thumbnails loaded on demand. Select Grid for responsive columns or List for compact rows. Scroll using the mouse wheel, trackpad or scrollbar. Home, End, Page Up and Page Down also work. Select the running job for live details. In the full sidebar, select **Local processing** to open the running conversion or the queue when idle. Select **by PlasticBuild** to visit the author’s GitHub profile.
 - **Overview** shows cumulative source and output sizes. It includes successful exports, even when copies are kept. Hover over the chart to compare the same number of videos.
 - **About** opens the latest release, source and Windows Startup Apps. Enable login launch with Install.ps1 -EnableStartup or add a shortcut with the --tray argument to shell:startup. Use Windows Settings → Apps → Startup to disable it.
+
+### Choosing an encoder on your PC
+
+Open **Studio → Hardware → Benchmark** when the queue is idle. BitWise encodes generated 720p60 footage with Balanced and Fast CPU presets and tests NVIDIA NVENC, Intel Quick Sync (QSV) and AMD AMF using the color depth chosen in Convert settings. It checks the decoded frame count, codec, bit depth and quality before offering successful hardware modes under **Convert → Settings → Video codec**. Run the benchmark again after changing the driver or color depth. The availability of an encoder in FFmpeg alone does not establish hardware support. QSV and AMF use bitrate mode.
+
+![Convert settings showing the video codec, speed, color depth, and RAM settings shortcut](docs/options.png)
+
+CPU AV1 uses SVT-AV1 with runtime instruction selection. Try Fast to shorten encoding time, then check the quality and size on a representative clip. The fastest test encoder can produce larger output or miss your quality target. The benchmark leaves the current queue and encoder selection unchanged.
+
+### Memory and time estimates
+
+Open **Convert → Settings → RAM settings** or **Protection**. Automatic adapts to available hardware and reduces parallelism on systems with 8 GiB of RAM or less. Memory efficient uses a 1,024 MB target. Choose Custom, type a target from 256 to 262,144 MB and press Enter. Escape cancels the edit.
+
+![Memory options and load protection](docs/protection.png)
+
+These are soft targets. BitWise samples the working sets of the app and its direct media workers. It trims the thumbnail cache, suspends preview loading under memory pressure and limits parallelism for new CPU encodes. Already running encodes can exceed the target. Windows and other applications use additional memory.
+
+The live size counter shows bytes already written. The separate final size range uses the chosen video sample, audio and outcomes from up to 40 comparable conversions. The range stays fixed during encoding. If output exceeds the range, BitWise flags it and displays the actual size during verification.
+
+**Convert → Live** and the tray tooltip show estimated time left for the current clip and the queue, including the current clip once. Estimates use live throughput and recent successful jobs, including verification. Unknown clip lengths use typical job times. The app shows Learning until it has a basis for an estimate. Pauses, retries and a mix of video lengths can change the result.
 
 ## Updates
 
@@ -88,7 +110,7 @@ The updater authenticates the version and executable with the embedded RSA-3072 
 1. In **Convert → Settings**, open the preset dropdown. Choose Gameplay or Competitive FPS for Call of Duty. Leave Smart and Copy audio selected. Start with Keep original.
 2. **Analyze only** compares software AV1 and H.265 on samples. Click the History entry for per-codec scores. No permanent video is created. **Studio → Dry run** queues a folder analysis. **Storage report** aggregates the latest passing estimates per file version across the library.
 3. Choose **Add videos** or **Add folder**. Jobs begin automatically when the system is available. Click rows in Job queue to cancel waiting jobs. Pause suspends the active encoder. Skip stops the job.
-4. See History for the result. Exports use .bitwise.AV1.mp4, .bitwise.H265.mp4, .bitwise.NVENC.mp4 or .bitwise.Audio.mp4. An existing export is never overwritten.
+4. See History for the result. Exports use .bitwise.AV1.mp4, .bitwise.H265.mp4, a hardware-specific MP4 suffix or .bitwise.Audio.mp4. An existing export is never overwritten.
 5. Use **Compare** for a synchronized three-second midpoint loop sampled at 12 fps. Choose the original, then its export. Drag across the picture, pause, step or use 2× zoom. This scaled preview is intended for quick comparison. Check full-size playback before replacing unique recordings.
 
 Numbers are editable with Enter to apply and Escape to cancel. Other tiles cycle. Jobs and watch rules retain a snapshot of their settings. The process activity report can be exported as JSON in History. It includes local paths.
@@ -97,7 +119,7 @@ Numbers are editable with Enter to apply and Escape to cancel. Other tiles cycle
 
 Preset rates are based on 1080p30. Presets scale for pixel count and frame rate and cap the initial video target at about 66% of known source video bitrate. Custom accepts a fixed target in kbps. Encoder speed affects both output quality and processing time. Advanced offers a constant-quality override (lower means higher quality), file-size ceiling in decimal MB, keyframe interval and limits for video height and frame rate. Setting a target rate disables constant-quality override. Actual rates vary. Audio-only keeps the video bitstream.
 
-Smart compares short AV1 and software HEVC trial encodes. Profiles other than Custom can retry at 40% higher bitrate. NVENC is a separate GPU option. Smart favors smaller estimated outputs that meet the quality threshold, gives credit for higher scores and optionally favors faster encoding. If a full output misses quality or savings, Smart can try the other codec. Always judge the completed file. Sample estimates can differ from full exports.
+Smart compares short AV1 and software HEVC trial encodes. Profiles other than Custom can retry at 40% higher bitrate. GPU encoders are separate choices. Smart favors smaller estimated outputs that meet the quality threshold, gives credit for higher scores and optionally favors faster encoding. If a full output misses quality or savings, Smart can try the other codec. Always judge the completed file. Sample estimates can differ from full exports.
 
 VMAF is sampled, typically over three one-second windows, not all frames. Adaptive mode for gameplay uses a keyframe change heuristic on clips up to five minutes. It also adjusts the initial rate from prior successful jobs in the same category and preset. Balanced with adaptive mode recognizes game and camera names in paths, including Call-of-Duty and SteelSeries Moments. Recognition is heuristic. Use an explicit preset for predictable handling. Gaming profiles measure structural similarity in upper and lower image bands. This is a proxy for HUD detail, not OCR or direct reticle recognition. The middle test window includes whole-frame SSIM and PSNR. Changed resolution or frame rate uses an adapted reference, so these scores cannot measure detail lost by downscaling.
 
@@ -109,7 +131,7 @@ BitWise checks complete decode, frame count, dimensions, duration, audio track c
 
 - **Watch folders** indexes existing files without converting them. It checks approximately every 15 seconds while available. New or modified files must stay stable for at least 60 seconds and pass an exclusive-open check. Choose a folder where recordings are saved after capture. Avoid overlapping rules. Removing a rule does not cancel waiting jobs.
 - **Protection** monitors named applications, CPU, GPU, fullscreen activity, battery and optional idle time. Specify executable names separated by commas. Polling takes approximately three seconds. Fullscreen ChatGPT is exempt from the fullscreen heuristic. CPU and GPU limits still apply. NVIDIA temperature readings use nvidia-smi when available. No CPU temperature sensor is required. Paused processes retain memory.
-- Close with **X** or minimize to keep processing in the system tray. Click the tray icon to restore the window. Hover over the tray icon for the current clip, encoding progress and number still waiting. Right-click to **Pause conversions**, **Resume conversions** or **Exit BitWise Video**. Resuming still respects automatic game and load protection. Automatic startup is optional. On restart, interrupted non-replacement jobs with unchanged sources can requeue. Inspect interrupted replacements manually. After a crash check for partial .bitwise- files before retrying.
+- Close with **X** or minimize to keep processing in the system tray. Click the tray icon to restore the window. Hover over the tray icon for the current clip, encoding progress, clip and queue time estimates, and number still waiting. Right-click to **Pause conversions**, **Resume conversions** or **Exit BitWise Video**. Resuming still respects automatic game and load protection. Automatic startup is optional. On restart, interrupted non-replacement jobs with unchanged sources can requeue. Inspect interrupted replacements manually. After a crash check for partial .bitwise- files before retrying.
 - **Keep original is the default.** Replacement is a separate opt-in confirmation per batch or watch registration. It verifies the new file, publishes a separate export and then moves the original to the Recycle Bin or holds it beside the source under a .bitwise-recovery-…bak name. The verified MP4 receives the base name. If the final rename fails, keep the verified export under its marked name. Use local fixed disks with Recycle Bin support. Back up valuable files independently.
 - **Studio → Recovery** cycles through immediate recycling and 7, 14 or 30 days of retention. Use **Review / restore** to move a held file to a separate restored filename. On expiry the app checks both digests before requesting recycling while the app runs. Changed or missing files are left for manual review. History opens the Windows Recycle Bin. Windows controls final retention. BitWise does not empty the bin.
 - **Exact duplicates** uses SHA-256. **Replay matches** compares one frame per second for up to 50 selected recordings, first 15 minutes per clip. Reported five-second or longer matches are suggestions. No automatic cutting or deletion of overlaps.
@@ -125,9 +147,9 @@ History, settings and reports are local under %LOCALAPPDATA%\BitWise Video. Exit
 
 Install.ps1 copies the program, icon and guide into the current user's Programs directory and creates Desktop and Start Menu shortcuts. Close the app before updating. No administrator privileges are required.
 
-Fallback locations are ffmpeg.exe and ffprobe.exe under C:\Program Files\Lian-Li\L-Connect 3\x64 and FFmpeg with VMAF under C:\Program Files\File Converter. Updates to those programs may affect BitWise. For a portable setup supply trusted ffmpeg.exe, ffprobe.exe and a VMAF-enabled FFmpeg named vmaf.exe under tools beside the installed executable. Encoding needs libsvtav1, libx265, libopus, AAC and optionally hevc_nvenc. No third-party media binaries are redistributed.
+Fallback locations are ffmpeg.exe and ffprobe.exe under C:\Program Files\Lian-Li\L-Connect 3\x64 and FFmpeg with VMAF under C:\Program Files\File Converter. Updates to those programs may affect BitWise. For a portable setup supply trusted ffmpeg.exe, ffprobe.exe and a VMAF-enabled FFmpeg named vmaf.exe under tools beside the installed executable. Encoding needs libsvtav1, libx265, libopus, AAC and optional hardware encoders for the installed GPU. No third-party media binaries are redistributed.
 
-Build with stable Rust on Windows x64 using `cargo build --release --locked`. Copy the compiled BitWiseVideo.exe beside Cargo.toml, then build the installer using `cargo build --manifest-path setup/Cargo.toml --release --locked`. The installer embeds the executable, icon and guide. Run cargo test --locked for unit tests including a disposable text-file recycling test. With the UI closed, BitWiseVideo.exe --check runs synthetic conversions and a benchmark, writing check.txt under the data folder. The test can defer for game or resource protection. It uses deliberately permissive quality thresholds to test code paths. These are not recommended library settings.
+Build with stable Rust on Windows x64 using `cargo build --release --locked`. Copy the compiled BitWiseVideo.exe beside Cargo.toml, then build the installer using `cargo build --manifest-path setup/Cargo.toml --release --locked`. The installer embeds the executable, icon and guide. Run cargo test --locked for unit tests including a disposable text-file recycling test. After exiting the app from the tray, BitWiseVideo.exe --check runs synthetic conversions and a benchmark, writing check.txt under the data folder. The test can defer for game or resource protection. It uses deliberately permissive quality thresholds to test code paths. These are not recommended library settings.
 
 
 

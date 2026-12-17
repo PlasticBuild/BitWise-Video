@@ -376,7 +376,7 @@ pub unsafe fn draw(c: &Canvas) {
     }
     c.text(340, 121, 650, 30, FG, "BitWise Video", true);
     c.text(341, 159, 445, 16, FG, "by PlasticBuild", true);
-    c.button(808, 159, 188, "Donate on Ko-fi  ↗", true, 127);
+    c.button(808, 159, 188, "Donate on Ko-fi", true, 127);
     c.text(
         341,
         192,

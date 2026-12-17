@@ -91,7 +91,65 @@ const PROFILES: [&str; 12] = [
     "Screen capture",
     "Camera",
 ];
-const CODECS: [&str; 4] = ["Smart", "AV1", "H.265", "NVENC"];
+const CODECS: [&str; 9] = [
+    "Smart",
+    "AV1",
+    "H.265",
+    "HEVC NVENC",
+    "AV1 NVENC",
+    "HEVC QSV",
+    "AV1 QSV",
+    "HEVC AMF",
+    "AV1 AMF",
+];
+const ENCODERS: [&str; 9] = [
+    "",
+    "libsvtav1",
+    "libx265",
+    "hevc_nvenc",
+    "av1_nvenc",
+    "hevc_qsv",
+    "av1_qsv",
+    "hevc_amf",
+    "av1_amf",
+];
+fn av1_mode(c: usize) -> bool {
+    matches!(c, 1 | 4 | 6 | 8)
+}
+fn hardware_bit(c: usize, depth: u32) -> u32 {
+    1u32 << (c + if depth == 10 { 10 } else { 0 })
+}
+fn next_encoder(now: usize, depth: u32, mask: u32, crf: u32) -> usize {
+    for n in 1..=CODECS.len() {
+        let c = (now + n) % CODECS.len();
+        if c <= 2 || ((mask & hardware_bit(c, depth) != 0) && (c <= 4 || crf == 0)) {
+            return c;
+        }
+    }
+    0
+}
+#[test]
+fn hardware_modes() {
+    assert_eq!(next_encoder(2, 10, 0, 0), 0);
+    let mask = hardware_bit(4, 10) | hardware_bit(6, 8) | hardware_bit(8, 8);
+    assert_eq!(next_encoder(2, 10, mask, 0), 4);
+    assert_eq!(next_encoder(2, 8, mask, 0), 6);
+    assert_eq!(next_encoder(6, 8, mask, 0), 8);
+    assert_eq!(next_encoder(2, 8, mask, 22), 0);
+    assert_eq!(next_encoder(8, 8, mask, 0), 0);
+    for i in 1..CODECS.len() {
+        assert_eq!(av1_mode(i), ENCODERS[i].contains("av1"))
+    }
+}
+fn matches_output(v: &Value, c: usize, depth: u32) -> bool {
+    let codec = if av1_mode(c) { "av1" } else { "hevc" };
+    v["codec_name"] == codec
+        && if depth == 10 {
+            v["pix_fmt"] == "yuv420p10le"
+        } else {
+            matches!(v["pix_fmt"].as_str(), Some("yuv420p" | "yuvj420p"))
+        }
+}
 const AUDIO: [&str; 3] = ["Copy", "Opus", "AAC"];
 #[derive(Serialize, Deserialize, Clone)]
 struct Opt {
@@ -172,6 +230,10 @@ struct Job {
     seconds: f64,
     time: u64,
     elapsed: u64,
+    #[serde(default)]
+    work_seconds: f64,
+    #[serde(default)]
+    verify_seconds: f64,
     watched: bool,
     #[serde(default)]
     recompress: bool,
@@ -197,6 +259,10 @@ struct Data {
     jobs: Vec<Job>,
     rules: Vec<Rule>,
     opt: Opt,
+    #[serde(default)]
+    ram_mb: u32,
+    #[serde(default)]
+    encoders: u32,
     idle: u32,
     block: String,
     cpu: u32,
@@ -407,6 +473,10 @@ fn probe(p: &str, count: bool) -> R<Value> {
         "-of",
         "json",
     ];
+    let limit = memory_workers().to_string();
+    if limit != "0" {
+        args.extend(["-threads", &limit]);
+    }
     if count {
         args.push("-count_frames")
     }
@@ -445,7 +515,11 @@ fn transform(o: &Opt) -> String {
     f
 }
 fn measure(p: &str, t: &str, s: f64, u: f64, filter: &str) -> R<f64> {
-    let log=run(2,&["-ss",&s.to_string(),"-t","1","-i",p,"-ss",&u.to_string(),"-t","1","-i",t,"-filter_complex",&format!("[0:v]{filter}scale=out_range=limited,format=yuv420p10le,setpts=PTS-STARTPTS[r];[1:v]scale=out_range=limited,format=yuv420p10le,setpts=PTS-STARTPTS[a];[a][r]libvmaf=n_threads=5:shortest=1[v]"),"-map","[v]","-f","null","-"])?;
+    let workers = match memory_workers() {
+        0 => 5,
+        n => n.min(5),
+    };
+    let log=run(2,&["-ss",&s.to_string(),"-t","1","-i",p,"-ss",&u.to_string(),"-t","1","-i",t,"-filter_complex",&format!("[0:v]{filter}scale=out_range=limited,format=yuv420p10le,setpts=PTS-STARTPTS[r];[1:v]scale=out_range=limited,format=yuv420p10le,setpts=PTS-STARTPTS[a];[a][r]libvmaf=n_threads={workers}:shortest=1[v]"),"-map","[v]","-f","null","-"])?;
     let n: f64 = log
         .split("VMAF score:")
         .nth(1)
@@ -466,6 +540,17 @@ impl Drop for Temp {
 fn encode(p: &str, t: &str, o: &Opt, c: usize, rate: u32, full: bool, s: Option<f64>) -> R<()> {
     let start = s.unwrap_or(0.).to_string();
     let mut a = vec!["-xerror"];
+    let workers = memory_workers();
+    let threads = workers.to_string();
+    let svt = if workers > 0 {
+        format!("tune=0:lp={workers}")
+    } else {
+        "tune=0".into()
+    };
+    let x265 = format!("pools={workers}:frame-threads=1");
+    if workers > 0 {
+        a.extend(["-threads", &threads, "-filter_threads", &threads]);
+    }
     if s.is_some() {
         a.extend(["-ss", &start])
     }
@@ -492,24 +577,28 @@ fn encode(p: &str, t: &str, o: &Opt, c: usize, rate: u32, full: bool, s: Option<
     let gop = o.gop.to_string();
     let br = format!("{rate}k");
     let range = if full { "full" } else { "limited" };
-    let vf = format!(
-        "scale=in_range={range}:out_range={range},format=yuv420p{}",
-        if o.depth == 10 { "10le" } else { "" }
-    );
+    let fmt = match (c, o.depth) {
+        (3..=8, 10) => "p010le",
+        (3..=8, 8) => "nv12",
+        (_, 10) => "yuv420p10le",
+        _ => "yuv420p",
+    };
+    let vf = format!("scale=in_range={range}:out_range={range},format={fmt}");
     let vf = transform(o) + &vf;
     if c == 0 {
         a.extend(["-c:v", "copy"])
     } else {
         a.extend([
             "-c:v",
-            ["", "libsvtav1", "libx265", "hevc_nvenc"][c],
-            "-preset",
-            [
-                [""; 3],
-                ["10", "8", "6"],
-                ["veryfast", "medium", "slow"],
-                ["p4", "p6", "p7"],
-            ][c][o.speed],
+            ENCODERS[c],
+            if c >= 7 { "-quality" } else { "-preset" },
+            match c {
+                1 => ["10", "8", "6"],
+                2 => ["veryfast", "medium", "slow"],
+                3 | 4 => ["p4", "p6", "p7"],
+                5 | 6 => ["veryfast", "medium", "slow"],
+                _ => ["speed", "balanced", "quality"],
+            }[o.speed],
             "-b:v",
             &br,
             "-vf",
@@ -524,7 +613,10 @@ fn encode(p: &str, t: &str, o: &Opt, c: usize, rate: u32, full: bool, s: Option<
         }
         if o.crf > 0 {
             let index = a.iter().position(|x| *x == "-b:v").unwrap();
-            if c == 3 {
+            if c >= 5 {
+                return Err("Choose bitrate mode for Intel or AMD encoding".into());
+            }
+            if matches!(c, 3 | 4) {
                 a[index + 1] = "0";
                 a.extend(["-cq", &crf])
             } else {
@@ -533,9 +625,14 @@ fn encode(p: &str, t: &str, o: &Opt, c: usize, rate: u32, full: bool, s: Option<
             }
         }
         if c == 1 {
-            a.extend(["-svtav1-params", "tune=0"])
+            a.extend(["-svtav1-params", &svt])
         } else {
-            a.extend(["-tag:v", "hvc1"])
+            if c == 2 && workers > 0 {
+                a.extend(["-x265-params", &x265]);
+            }
+            if !av1_mode(c) {
+                a.extend(["-tag:v", "hvc1"])
+            }
         }
     }
     a.extend(["-movflags", "+faststart", t]);
@@ -687,6 +784,7 @@ fn attempt(j: &mut Job) -> R<()> {
             v["width"], v["height"], fps, na
         );
     }
+    j.predicted = 0;
     let mut best = (0usize, 0u32, 0f64, f64::MAX);
     let id = format!("{}-{}", std::process::id(), now());
     if !audio {
@@ -793,6 +891,10 @@ fn attempt(j: &mut Job) -> R<()> {
             return Err("Below sample quality target".into());
         }
     } else {
+        j.predicted = j
+            .before
+            .saturating_sub(lab::audio_bytes(&m))
+            .saturating_add((na as f64 * o.arate as f64 * 125. * j.seconds) as u64);
         j.codec = "Audio".into()
     }
     let dest = Path::new(p).with_extension(format!("bitwise.{}.mp4", j.codec.replace('.', "")));
@@ -832,6 +934,10 @@ fn attempt(j: &mut Job) -> R<()> {
     if j.after >= j.before || j.after * 100 > j.before * (100 - o.min) as u64 {
         return Err("Minimum savings not met".into());
     }
+    {
+        let mut m = live::meter().lock().unwrap();
+        m.verify_at = Some(m.work);
+    }
     stage("Verifying frames, duration and audio");
     let a = probe(p, true)?;
     let b = probe(&t.0, true)?;
@@ -845,7 +951,8 @@ fn attempt(j: &mut Job) -> R<()> {
     {
         return Err("HDR tag mismatch".into());
     }
-    if x["nb_read_frames"].is_null()
+    if (!audio && !matches_output(y, best.0, o.depth))
+        || x["nb_read_frames"].is_null()
         || (o.fps == 0 && x["nb_read_frames"] != y["nb_read_frames"])
         || (o.fps > 0
             && (y["nb_read_frames"].as_str().unwrap_or("0").parse::<f64>()?
@@ -1179,6 +1286,11 @@ fn worker() {
             j.note += &e.to_string()
         }
         j.elapsed = start.elapsed().as_secs();
+        {
+            let m = live::meter().lock().unwrap();
+            j.work_seconds = m.work;
+            j.verify_seconds = m.verify_at.map_or(0., |n| (m.work - n).max(0.));
+        }
         j.time = now();
         let mut s = state().lock().unwrap();
         STOP.store(false, SeqCst);
@@ -1200,6 +1312,116 @@ fn worker() {
         s.stage.clear();
         save(&mut s);
     }
+}
+// Resident memory target in MB. 0 follows installed memory, 1 selects the compact profile.
+static BUDGET: AtomicU32 = AtomicU32::new(0);
+static RESIDENT: AtomicU32 = AtomicU32::new(0);
+static HIGH_RAM: AtomicBool = AtomicBool::new(false);
+fn memory_target(setting: u32, physical: u64) -> u32 {
+    match setting {
+        0 if physical > 0 && physical <= 8192 => 1536,
+        0 => 0,
+        1 => 1024,
+        n => n.clamp(256, 262144),
+    }
+}
+fn memory_info() -> (u64, u64) {
+    unsafe {
+        use windows_sys::Win32::System::SystemInformation::*;
+        let mut m: MEMORYSTATUSEX = zeroed();
+        m.dwLength = std::mem::size_of_val(&m) as u32;
+        if GlobalMemoryStatusEx(&mut m) == 0 {
+            return (0, 0);
+        }
+        (m.ullTotalPhys >> 20, m.ullAvailPhys >> 20)
+    }
+}
+fn set_budget(mode: u32) {
+    let target = memory_target(mode, memory_info().0);
+    BUDGET.store(target, SeqCst);
+    HIGH_RAM.store(target != 0 && RESIDENT.load(SeqCst) >= target, SeqCst);
+    live::trim_cache();
+}
+#[test]
+#[ignore = "runs isolated software encodes with FFmpeg"]
+fn memory_encode_smoke() {
+    STATE.set(Default::default()).ok().unwrap();
+    let dir = std::env::temp_dir().join(format!("BitWise-RAM-{}-{}", std::process::id(), now()));
+    fs::create_dir(&dir).unwrap();
+    {
+        let source = Temp(dir.join("test.mp4").to_string_lossy().into_owned());
+        run(
+            0,
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=640x360:rate=30:duration=2",
+                "-c:v",
+                "libx264",
+                "-crf",
+                "12",
+                &source.0,
+            ],
+        )
+        .unwrap();
+        for (mode, codec) in [(1, 1), (512, 2)] {
+            set_budget(mode);
+            let out = Temp(
+                dir.join(format!("out{codec}.mp4"))
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            encode(&source.0, &out.0, &Opt::default(), codec, 1200, false, None).unwrap();
+            let metadata = probe(&out.0, true).unwrap();
+            let v = video(&metadata).unwrap();
+            assert!(matches_output(v, codec, 10));
+            assert_eq!(v["nb_read_frames"], "60");
+            assert!(score(&source.0, &out.0, 0., 0.).unwrap() > 0.);
+        }
+    }
+    fs::remove_dir(dir).unwrap();
+}
+fn memory_workers() -> usize {
+    memory_threads(
+        BUDGET.load(SeqCst),
+        thread::available_parallelism().map_or(1, |n| n.get()),
+    )
+}
+fn memory_threads(budget: u32, cores: usize) -> usize {
+    if budget == 0 {
+        return 0;
+    }
+    ((budget as usize / 512).clamp(1, 6)).min(cores.max(1))
+}
+unsafe fn working_set(pid: u32) -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::*;
+    let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid);
+    if h.is_null() {
+        return 0;
+    }
+    let mut info: PROCESS_MEMORY_COUNTERS = zeroed();
+    let bytes = std::mem::size_of_val(&info) as u32;
+    info.cb = bytes;
+    let ok = GetProcessMemoryInfo(h, &mut info, bytes);
+    CloseHandle(h);
+    if ok != 0 {
+        info.WorkingSetSize as u64
+    } else {
+        0
+    }
+}
+#[test]
+fn memory_modes() {
+    assert_eq!(memory_target(0, 65536), 0);
+    assert_eq!(memory_target(0, 4096), 1536);
+    assert_eq!(memory_target(1, 32768), 1024);
+    assert_eq!(memory_target(768, 8192), 768);
+    assert_eq!(memory_threads(768, 16), 1);
+    assert_eq!(memory_threads(4096, 2), 2);
+    assert_eq!(memory_threads(0, 16), 0);
+    assert!(memory_info().0 > 0);
+    assert!(unsafe { working_set(std::process::id()) } > 0);
 }
 unsafe fn monitor() {
     let (mut query, mut cpu, mut gpu) = (0, 0, 0);
@@ -1329,12 +1551,19 @@ unsafe fn monitor() {
                 fullscreen = true;
             }
         }
+        let own = std::process::id();
+        let mut ram = working_set(own);
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         let mut pe: PROCESSENTRY32W = zeroed();
         pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as _;
         if Process32FirstW(snap, &mut pe) != 0 {
             loop {
                 let n = str16(&pe.szExeFile).to_lowercase();
+                if pe.th32ParentProcessID == own
+                    && matches!(n.as_str(), "ffmpeg.exe" | "ffprobe.exe" | "vmaf.exe")
+                {
+                    ram += working_set(pe.th32ProcessID);
+                }
                 if pe.th32ProcessID == front && n == "chatgpt.exe" {
                     fullscreen = false;
                 }
@@ -1343,7 +1572,6 @@ unsafe fn monitor() {
                     .any(|s| s.trim().trim_end_matches(".exe") == n.trim_end_matches(".exe"))
                 {
                     reason = format!("{} running", n);
-                    break;
                 }
                 if Process32NextW(snap, &mut pe) == 0 {
                     break;
@@ -1351,6 +1579,18 @@ unsafe fn monitor() {
             }
         }
         CloseHandle(snap);
+        let used = (ram / 1_000_000) as u32;
+        RESIDENT.store(used, SeqCst);
+        let target = BUDGET.load(SeqCst);
+        let (physical, free) = memory_info();
+        let pressure = physical > 0 && free < (physical / 20).clamp(256, 1024);
+        HIGH_RAM.store(pressure || (target > 0 && used >= target), SeqCst);
+        if HIGH_RAM.load(SeqCst) {
+            live::trim_cache();
+        }
+        if pressure && reason.is_empty() && state().lock().unwrap().active.is_none() {
+            reason = "Low available memory".into();
+        }
         if fullscreen && reason.is_empty() {
             reason = "Fullscreen application".into()
         }
@@ -1605,6 +1845,10 @@ fn main() {
             .into()
         }
     }
+    if s.d.hardware != lab::hardware() {
+        s.d.encoders = 0;
+    }
+    set_budget(s.d.ram_mb);
     STATE.set(Arc::new(Mutex::new(s))).ok();
     unsafe { ui() }
 }
@@ -1620,6 +1864,39 @@ fn rgb(c: u32) -> u32 {
 }
 struct Canvas {
     dc: HDC,
+}
+thread_local! {static UI_FACE:std::cell::RefCell<Option<LOGFONTW>>=const{std::cell::RefCell::new(None)};}
+unsafe fn ui_font(height: i32, strong: bool) -> HFONT {
+    let mut font = UI_FACE.with(|cell| {
+        *cell.borrow_mut().get_or_insert_with(|| {
+            let mut metrics: NONCLIENTMETRICSW = zeroed();
+            metrics.cbSize = std::mem::size_of_val(&metrics) as u32;
+            if SystemParametersInfoW(
+                SPI_GETNONCLIENTMETRICS,
+                metrics.cbSize,
+                (&mut metrics as *mut NONCLIENTMETRICSW).cast(),
+                0,
+            ) != 0
+            {
+                metrics.lfMessageFont
+            } else {
+                let mut f: LOGFONTW = zeroed();
+                GetObjectW(
+                    GetStockObject(DEFAULT_GUI_FONT),
+                    std::mem::size_of_val(&f) as i32,
+                    (&mut f as *mut LOGFONTW).cast(),
+                );
+                f
+            }
+        })
+    });
+    font.lfHeight = -height;
+    font.lfWidth = 0;
+    if strong {
+        font.lfWeight = font.lfWeight.max(600);
+    }
+    font.lfQuality = ANTIALIASED_QUALITY;
+    CreateFontIndirectW(&font)
 }
 impl Canvas {
     unsafe fn rect(&self, x: i32, y: i32, width: i32, height: i32, color: u32, r: i32) {
@@ -1676,22 +1953,7 @@ impl Canvas {
         DeleteObject(font);
     }
     unsafe fn text(&self, x: i32, y: i32, width: i32, h: i32, color: u32, t: &str, bold: bool) {
-        let f = CreateFontW(
-            -h,
-            0,
-            0,
-            0,
-            if bold { 600 } else { 400 },
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            5,
-            0,
-            w("Segoe UI").as_ptr(),
-        );
+        let f = ui_font(h, bold);
         let old = SelectObject(self.dc, f);
         SetTextColor(self.dc, rgb(color));
         let mut r = RECT {
@@ -1723,17 +1985,24 @@ impl Canvas {
             if hot { MINT } else { LINE },
             level,
         );
-        self.text(
-            x + 13,
-            y + 6,
-            width - 20,
-            15,
-            if hot { BG } else { FG },
-            label,
-            true,
-        );
         if id == 117 {
-            self.text(x + 205, y + 5, 22, 15, FG, "▾", true);
+            self.text(x + 12, y + 6, 48, 15, FG, "Preset", true);
+            self.rect(x + 65, y + 9, 1, 20, 0x678297, 0);
+            self.text(x + 76, y + 7, 128, 14, FG, label, true);
+            self.text(x + 206, y + 5, 20, 15, FG, "▾", true);
+        } else if id == 127 {
+            self.text(x + 26, y + 6, width - 48, 16, BG, label, false);
+            self.glyph(x + 146, y + 12, 14, BG, 0xe8a7);
+        } else {
+            self.text(
+                x + 13,
+                y + 6,
+                width - 20,
+                15,
+                if hot { BG } else { FG },
+                label,
+                true,
+            );
         }
         if saved != 0 {
             RestoreDC(self.dc, saved);
@@ -2164,22 +2433,7 @@ unsafe fn position_editor(h: HWND) {
         32 * v.h / 690,
         1,
     );
-    let font = CreateFontW(
-        -((17 * v.h / 690).max(10)),
-        0,
-        0,
-        0,
-        400,
-        0,
-        0,
-        0,
-        1,
-        0,
-        0,
-        5,
-        0,
-        w("Segoe UI").as_ptr(),
-    );
+    let font = ui_font((17 * v.h / 690).max(10), false);
     if !font.is_null() {
         SendMessageW(EDIT, WM_SETFONT, font as usize, 1);
         if !EDIT_FONT.is_null() {
@@ -2234,6 +2488,9 @@ unsafe fn paint(h: HWND) {
         false,
     );
     if PAGE == 1 {
+        if live::SETTINGS {
+            c.button(622 + dx, 24, 155, "RAM settings", false, 48);
+        }
         c.button(790 + dx, 24, 99, "Live", !live::SETTINGS, 113);
         c.button(899 + dx, 24, 127, "Settings", live::SETTINGS, 115);
     }
@@ -2268,7 +2525,11 @@ unsafe fn paint(h: HWND) {
     } else if PAGE == 1 {
         let labels = [
             "Preset",
-            "Video codec",
+            if d.encoders == 0 {
+                "Video codec  /  GPU via Studio"
+            } else {
+                "Video codec"
+            },
             if o.crf > 0 {
                 "Quality override"
             } else {
@@ -2325,7 +2586,15 @@ unsafe fn paint(h: HWND) {
             );
             hit(x, y, 255, 76, 20 + i)
         }
-        c.text(238,460,791,14,DIM,"Preset rates scale with resolution and fps. Editing bitrate selects Custom (fixed kbps).",false);
+        c.text(
+            238,
+            460,
+            791,
+            14,
+            DIM,
+            "Run Studio → Hardware benchmark to unlock GPU encoders for this color depth.",
+            false,
+        );
         c.text(
             238,
             485,
@@ -2365,20 +2634,60 @@ unsafe fn paint(h: HWND) {
             ("CPU limit", format!("{}%", d.cpu)),
             ("GPU limit", format!("{}%", d.gpu)),
             ("Idle before start", format!("{} min", d.idle)),
-            (
-                "Pause while these processes run   /   comma separated",
-                d.block.clone(),
-            ),
         ]
         .iter()
         .enumerate()
         {
-            let y = 111 + i as i32 * 90;
-            c.rect(238, y, 787, 78, PANEL, 18);
-            c.text(255, y + 7, 750, 14, DIM, title, false);
-            c.text(255, y + 34, 750, 17, MINT, val, true);
-            hit(238, y, 787, 78, 40 + i as i32)
+            let x = 238 + i as i32 * 266;
+            c.rect(x, 109, 255, 80, PANEL, 16);
+            c.text(x + 16, 117, 220, 14, DIM, title, false);
+            c.text(x + 16, 141, 220, 19, MINT, val, true);
+            hit(x, 109, 255, 80, 40 + i as i32);
         }
+        c.rect(238, 202, 787, 78, PANEL, 16);
+        c.text(
+            255,
+            209,
+            750,
+            14,
+            DIM,
+            "Pause while these processes run   /   comma separated",
+            false,
+        );
+        c.text(255, 235, 750, 16, MINT, &d.block, true);
+        hit(238, 202, 787, 78, 43);
+        c.rect(238, 294, 787, 176, PANEL, 18);
+        c.text(256, 306, 305, 18, FG, "Memory usage", true);
+        let used = RESIDENT.load(SeqCst);
+        let target = BUDGET.load(SeqCst);
+        let usage = if target > 0 {
+            format!("{used} MB in use   /   {target} MB soft limit")
+        } else {
+            format!("{used} MB in use   /   Automatic")
+        };
+        c.text(
+            596,
+            308,
+            406,
+            14,
+            if HIGH_RAM.load(SeqCst) {
+                0xffbe79
+            } else {
+                MINT
+            },
+            &usage,
+            true,
+        );
+        c.button(256, 346, 180, "Automatic", d.ram_mb == 0, 46);
+        c.button(448, 346, 205, "Memory efficient", d.ram_mb == 1, 47);
+        let custom = if d.ram_mb > 1 {
+            format!("Custom   /   {} MB", d.ram_mb)
+        } else {
+            "Custom MB".into()
+        };
+        c.button(665, 346, 338, &custom, d.ram_mb > 1, 44);
+        c.text(256,392,752,14,FG,"Includes BitWise and its media workers. Select Custom to enter a target in MB (256 or more).",false);
+        c.text(256,418,752,14,DIM,"Limits cache and encoder threads. Active jobs can exceed the target. New encodes use the change.",false);
         c.text(239,483,788,15,FG,"Also pauses on battery and in fullscreen apps. Close or minimize to keep monitoring in the tray.",false);
         c.button(239, 536, 195, "Open local data", false, 45);
         c.button(450, 536, 190, "Windows startup", false, 125);
@@ -2519,14 +2828,7 @@ unsafe fn paint(h: HWND) {
         )),
         false,
     );
-    c.button(
-        565 + dx,
-        623 + dy,
-        228,
-        &format!("Preset   {}", PROFILES[o.profile]),
-        false,
-        117,
-    );
+    c.button(565 + dx, 623 + dy, 228, PROFILES[o.profile], false, 117);
 
     c.button(
         805 + dx,
@@ -2825,7 +3127,11 @@ fn editor_bounds(id: i32) -> (i32, i32, i32) {
     } else if id < 40 {
         (248 + ((id - 20) % 3) * 266, 132 + ((id - 20) / 3) * 87, 232)
     } else {
-        (248, 141 + (id - 40) * 90, 742)
+        match id {
+            43 => (250, 234, 754),
+            44 => (667, 348, 332),
+            _ => (249 + (id - 40) * 266, 140, 228),
+        }
     }
 }
 unsafe fn create_editor(h: HWND, val: &str) {
@@ -2867,7 +3173,18 @@ unsafe fn apply(h: HWND, cancel: bool) {
         d.block = t
     } else if let Ok(n) = t.parse::<u32>() {
         match FIELD {
-            90 => d.opt.crf = n.min(51),
+            90 => {
+                if n > 0 && d.opt.codec >= 5 {
+                    drop(s);
+                    msg(
+                        h,
+                        "Intel and AMD encoders use bitrate mode. Choose a CPU encoder for CRF.",
+                        false,
+                    );
+                    return;
+                }
+                d.opt.crf = n.min(51)
+            }
             91 => d.opt.limit = n.min(999999),
             92 => d.opt.gop = n.min(10000),
             93 => d.opt.hud = n.min(100),
@@ -2883,6 +3200,10 @@ unsafe fn apply(h: HWND, cancel: bool) {
             40 => d.cpu = n.clamp(5, 100),
             41 => d.gpu = n.clamp(5, 100),
             42 => d.idle = n.min(240),
+            44 => {
+                d.ram_mb = n.clamp(256, 262144);
+                set_budget(d.ram_mb);
+            }
             _ => (),
         }
     }
@@ -3349,20 +3670,36 @@ unsafe fn click(h: HWND, id: i32) -> R<()> {
             }
             save(&mut s)
         }
+        46 | 47 => {
+            let mut s = state().lock().unwrap();
+            s.d.ram_mb = (id - 46) as u32;
+            set_budget(s.d.ram_mb);
+            save(&mut s);
+        }
+        44 => {
+            let current = state().lock().unwrap().d.ram_mb;
+            edit(h, 44, &if current > 1 { current } else { 2048 }.to_string());
+        }
+        48 => click(h, 5)?,
         21..=31 | 40..=43 => {
             let mut s = state().lock().unwrap();
             let d = &mut s.d;
             let o = &mut d.opt;
             let mut n = None;
             match id {
-                21 => o.codec = (o.codec + 1) % 4,
+                21 => o.codec = next_encoder(o.codec, o.depth, d.encoders, o.crf),
                 22 => n = Some(o.rate),
                 23 => n = Some(o.quality),
                 24 => o.audio = (o.audio + 1) % 3,
                 25 => n = Some(o.arate),
                 26 => o.speed = (o.speed + 1) % 3,
                 27 => n = Some(o.min),
-                28 => o.depth = 18 - o.depth,
+                28 => {
+                    o.depth = 18 - o.depth;
+                    if o.codec >= 3 && d.encoders & hardware_bit(o.codec, o.depth) == 0 {
+                        o.codec = if av1_mode(o.codec) { 1 } else { 2 }
+                    }
+                }
                 29 => n = Some(o.samples),
                 30 => o.recursive = !o.recursive,
                 31 => o.recycle = !o.recycle,
@@ -3479,6 +3816,12 @@ unsafe fn brand() -> HICON {
 }
 const TRAY_TIMER: usize = 8;
 fn tip_part(s: &str, max: usize) -> String {
+    if s.encode_utf16().count() <= max {
+        return s
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+    }
     let mut out = String::new();
     let mut used = 0;
     for ch in s.chars() {
@@ -3514,10 +3857,24 @@ fn tray_text(s: &State, m: &live::Meter, paused: bool) -> String {
     {
         status = format!("{}% · {}", live::percent(m), status);
     }
-    let mut text = format!("BitWise Video · {waiting} in queue\n{status}");
+    let mut text = format!(
+        "BitWise Video · {waiting} in queue\n{}",
+        tip_part(&status, 39)
+    );
+    if active.is_some() || waiting > 0 {
+        text.push('\n');
+        text.push_str(&tip_part(
+            &live::eta(s, m, paused || !s.hold.is_empty()),
+            40,
+        ));
+    }
+
     if let Some(j) = active {
         text.push('\n');
-        text.push_str(&tip_part(&name(&j.path), 127 - text.encode_utf16().count()));
+        text.push_str(&tip_part(
+            &name(&j.path),
+            127usize.saturating_sub(text.encode_utf16().count()).max(1),
+        ));
     }
     text
 }
@@ -3541,6 +3898,7 @@ fn tray_status() {
     let text = tray_text(&s, &m, false);
     assert!(text.contains("1 in queue\n27% · Encoding AV1"));
     assert!(text.ends_with('…') && text.encode_utf16().count() <= 127);
+    assert!(text.contains("Clip ~") && text.contains("Queue ~"));
     assert!(tray_text(&s, &m, true).contains("27% · Paused"));
     s.hold = "Fullscreen application".into();
     assert!(tray_text(&s, &m, false).contains("Waiting · Fullscreen application"));
@@ -3591,6 +3949,11 @@ unsafe fn style_caption(h: HWND) {
 
 unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
     match m {
+        WM_SETTINGCHANGE => {
+            UI_FACE.with(|f| *f.borrow_mut() = None);
+            position_editor(h);
+            InvalidateRect(h, null(), 0);
+        }
         WM_GETMINMAXINFO => {
             let info = &mut *(b as *mut MINMAXINFO);
             let dpi = GetDpiForWindow(h).max(96) as i32;
@@ -3613,7 +3976,10 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
         }
         WM_PAINT => paint(h),
         WM_ERASEBKGND => return 1,
-        WM_TIMER if a == TRAY_TIMER => tray(h, NIM_MODIFY),
+        WM_TIMER if a == TRAY_TIMER => {
+            live::tick_work(!blocked());
+            tray(h, NIM_MODIFY);
+        }
         WM_TIMER if a == live::HOVER_TIMER => {
             InvalidateRect(h, null(), 0);
         }
