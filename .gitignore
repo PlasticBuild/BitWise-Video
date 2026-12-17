@@ -1,0 +1,13 @@
+/target/
+*.mp4
+*.exe
+*.pfx
+*.pem
+*.key
+*.json
+*.log
+*.sig
+*.bmp
+*.zip
+*.7z
+.env

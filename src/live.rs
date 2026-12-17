@@ -1,0 +1,889 @@
+use super::*;
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader};
+#[derive(Default, Clone)]
+pub struct Meter {
+    pub time: f64,
+    pub duration: f64,
+    pub speed: f64,
+    pub fps: f64,
+    pub bytes: u64,
+    pub frame: u64,
+    pub src: u64,
+    pub format: String,
+    pub codec: String,
+    pub rate: u32,
+    pub trail: VecDeque<f64>,
+}
+static METER: OnceLock<Mutex<Meter>> = OnceLock::new();
+pub fn meter() -> &'static Mutex<Meter> {
+    METER.get_or_init(|| Mutex::new(Meter::default()))
+}
+pub fn reset() {
+    *meter().lock().unwrap() = Meter::default()
+}
+pub fn start(j: &Job, rate: u32) {
+    let mut m = meter().lock().unwrap();
+    m.rate = rate;
+    m.codec = j.codec.clone();
+    m.time = 0.;
+    m.bytes = 0;
+    m.frame = 0;
+    m.fps = 0.;
+    m.speed = 0.;
+    m.trail.clear()
+}
+pub fn parse(reader: impl Read) {
+    let mut point = Meter::default();
+    for l in BufReader::new(reader).lines().map_while(Result::ok) {
+        let Some((k, v)) = l.split_once('=') else {
+            continue;
+        };
+        let val = v
+            .trim()
+            .trim_end_matches('x')
+            .parse::<f64>()
+            .unwrap_or_default()
+            .max(0.);
+        match k {
+            "out_time_us" => point.time = val / 1e6,
+            "fps" => point.fps = val,
+            "frame" => point.frame = val as u64,
+            "speed" => point.speed = val,
+            "total_size" => point.bytes = val as u64,
+            "progress" => {
+                let mut m = meter().lock().unwrap();
+                m.time = point.time;
+                m.frame = point.frame;
+                m.fps = point.fps;
+                m.bytes = point.bytes;
+                m.speed = point.speed;
+                if m.trail.len() >= 52 {
+                    m.trail.pop_front();
+                }
+                m.trail.push_back(point.fps);
+            }
+            _ => (),
+        }
+    }
+}
+fn stamp(n: f64) -> String {
+    let s = n as u64;
+    format!("{:02}:{:02}", s / 60, s % 60)
+}
+fn percent(m: &Meter) -> i32 {
+    ((m.time / m.duration.max(0.001) * 100.).clamp(0., 100.)) as i32
+}
+#[derive(Default)]
+struct Cache {
+    wanted: Vec<(String, String, u32)>,
+    images: VecDeque<(String, Vec<u8>)>,
+}
+static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+fn cache() -> &'static Mutex<Cache> {
+    CACHE.get_or_init(|| Mutex::new(Cache::default()))
+}
+pub fn clear_requests() {
+    cache().lock().unwrap().wanted.clear()
+}
+pub fn fetch() {
+    while !EXIT.load(SeqCst) {
+        thread::sleep(Duration::from_millis(130));
+        if blocked() {
+            continue;
+        }
+        let item = {
+            let mut t = cache().lock().unwrap();
+            t.wanted.pop()
+        };
+        let Some((k, p, sec)) = item else { continue };
+        let pos = if sec == 0 {
+            "0.2".to_owned()
+        } else {
+            sec.to_string()
+        };
+        let mut cmd = Command::new(exe(0));
+        cmd.creation_flags(CREATE_NO_WINDOW | IDLE_PRIORITY_CLASS)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-threads",
+                "1",
+                "-filter_threads",
+                "1",
+                "-ss",
+                &pos,
+                "-i",
+                &p,
+                "-an",
+                "-sn",
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=384:216:force_original_aspect_ratio=increase,crop=384:216,format=bgr24",
+                "-threads",
+                "1",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ]);
+        let mut pixels = vec![];
+        if let Ok(mut child) = cmd.spawn() {
+            let pipe = child.stdout.take().unwrap();
+            let read = thread::spawn(move || {
+                let mut v = vec![];
+                let _ = pipe.take(384 * 216 * 3 + 1).read_to_end(&mut v);
+                v
+            });
+            let start = Instant::now();
+            loop {
+                if child.try_wait().ok().flatten().is_some() {
+                    break;
+                }
+                if blocked() || EXIT.load(SeqCst) || start.elapsed().as_secs() > 6 {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(65))
+            }
+            pixels = read.join().unwrap_or_default();
+        }
+        if blocked() {
+            continue;
+        }
+        let mut t = cache().lock().unwrap();
+        t.wanted.retain(|i| i.0 != k);
+        t.images.push_front((k, pixels));
+        t.images.truncate(28);
+    }
+}
+pub unsafe fn picture(c: &Canvas, j: &Job, x: i32, y: i32, width: i32, height: i32, sec: u32) {
+    let key = format!("{}@{}", j.key, sec);
+    let mut t = cache().lock().unwrap();
+    let exact = t.images.iter().position(|(k, _)| k == &key);
+    if exact.is_none() && !t.wanted.iter().any(|v| v.0 == key) {
+        t.wanted.insert(0, (key, j.path.clone(), sec))
+    }
+    let cached = exact.or_else(|| {
+        t.images
+            .iter()
+            .position(|(k, v)| k.starts_with(&j.key) && !v.is_empty())
+    });
+    if let Some(i) = cached {
+        let pixels = &t.images[i].1;
+        if pixels.len() == 384 * 216 * 3 {
+            let mut bi: BITMAPINFO = zeroed();
+            bi.bmiHeader.biSize = 40;
+            bi.bmiHeader.biWidth = 384;
+            bi.bmiHeader.biHeight = -216;
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 24;
+            let reg = CreateRoundRectRgn(x, y, x + width + 1, y + height + 1, 14, 14);
+            let saved = SaveDC(c.dc);
+            ExtSelectClipRgn(c.dc, reg, RGN_AND);
+            SetStretchBltMode(c.dc, HALFTONE as i32);
+            let crop = (216 * width / height).min(384);
+            let ch = (384 * height / width).min(216);
+            StretchDIBits(
+                c.dc,
+                x,
+                y,
+                width,
+                height,
+                (384 - crop) / 2,
+                (216 - ch) / 2,
+                crop,
+                ch,
+                pixels.as_ptr() as _,
+                &bi,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            );
+            RestoreDC(c.dc, saved);
+            DeleteObject(reg);
+            return;
+        }
+    }
+    c.rect(x, y, width, height, 0x1b3143, 13);
+    c.text(
+        x + width / 2 - 8,
+        y + height / 2 - 14,
+        24,
+        17,
+        DIM,
+        "▶",
+        false,
+    )
+}
+pub unsafe fn gradient(dc: HDC, x: i32, y: i32, a: i32, b: i32, left: u32, right: u32, vert: bool) {
+    let pt = |x, y, col: u32| TRIVERTEX {
+        x,
+        y,
+        Red: ((col >> 16 & 255) * 257) as u16,
+        Green: ((col >> 8 & 255) * 257) as u16,
+        Blue: ((col & 255) * 257) as u16,
+        Alpha: 65535,
+    };
+    let vertices = [pt(x, y, left), pt(x + a, y + b, right)];
+    let m = [0u32, 1];
+    GdiGradientFill(
+        dc,
+        vertices.as_ptr(),
+        2,
+        m.as_ptr() as _,
+        1,
+        if vert {
+            GRADIENT_FILL_RECT_V
+        } else {
+            GRADIENT_FILL_RECT_H
+        },
+    );
+}
+unsafe fn outline(dc: HDC, reg: HRGN, color: u32) {
+    let brush = CreateSolidBrush(rgb(color));
+    FrameRgn(dc, reg, brush, 1, 1);
+    DeleteObject(brush);
+}
+pub unsafe fn glass(dc: HDC, x: i32, y: i32, a: i32, b: i32, r: i32, col: u32) {
+    let (top, base, edge) = match col {
+        PANEL => (0x233246, 0x131e2e, 0x3a4d61),
+        LINE => (0x374a61, 0x202f43, 0x52687e),
+        MINT => (0x98ffde, 0x4adab7, 0xc5ffef),
+        _ => (0x205051, 0x103035, 0x357570),
+    };
+    let reg = CreateRoundRectRgn(x, y, x + a + 1, y + b + 1, r, r);
+    let old = SaveDC(dc);
+    ExtSelectClipRgn(dc, reg, RGN_AND);
+    gradient(dc, x, y, a, b, top, base, true);
+    outline(dc, reg, edge);
+    gradient(
+        dc,
+        x + r / 2,
+        y,
+        a - r,
+        1,
+        if col == MINT { 0xe1ffff } else { 0x70899b },
+        edge,
+        false,
+    );
+    RestoreDC(dc, old);
+    DeleteObject(reg);
+}
+pub static mut HOVER: i32 = -1;
+pub static mut DRAG: bool = false;
+pub static mut LIST: bool = false;
+pub static mut TOP: i32 = 0;
+pub static mut MAX: i32 = 0;
+pub static mut THUMB: i32 = 0;
+pub static mut SETTINGS: bool = false;
+pub unsafe fn lookup(x: i32, y: i32) -> i32 {
+    HITS.with(|m| {
+        m.borrow()
+            .iter()
+            .rev()
+            .find(|&&(l, t, r, b, _)| x >= l && x < r && y >= t && y < b)
+            .map_or(-1, |v| v.4)
+    })
+}
+pub unsafe fn lift(c: &Canvas, h: HWND) {
+    let mut pt = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut pt);
+    ScreenToClient(h, &mut pt);
+    HOVER = lookup(pt.x, pt.y);
+    if HOVER < 0 || HOVER == 87 || HOVER == 119 || !EDIT.is_null() {
+        return;
+    }
+    let target = HITS.with(|v| v.borrow().iter().find(|v| v.4 == HOVER).copied());
+    if let Some((x, y, r, b, _)) = target {
+        let (a, d) = (r - x, b - y);
+        if d < 25 {
+            return;
+        }
+        let old = SaveDC(c.dc);
+        if PAGE == 2 && y > 145 {
+            IntersectClipRect(c.dc, 230, 152, 1030, 598);
+        }
+        let reg = CreateRoundRectRgn(x, y - 3, r + 1, b - 2, 15, 15);
+        ExtSelectClipRgn(c.dc, reg, RGN_AND);
+        BitBlt(c.dc, x, y - 3, a, d, c.dc, x, y, SRCCOPY);
+        outline(c.dc, reg, 0x8ce9da);
+        RestoreDC(c.dc, old);
+        DeleteObject(reg);
+    }
+}
+pub unsafe fn scroll(y: i32) {
+    TOP = (((y - 154 - THUMB / 2) as f64 / (438 - THUMB).max(1) as f64) * MAX as f64)
+        .round()
+        .clamp(0., MAX as f64) as i32
+}
+pub unsafe fn queue_page(c: &Canvas, s: &State) {
+    let mut v: Vec<_> =
+        s.d.jobs
+            .iter()
+            .enumerate()
+            .filter(|(_, j)| matches!(&*j.status, "Queued" | "Running"))
+            .collect();
+    v.sort_by_key(|(_, j)| j.status != "Running");
+    let n = v.len();
+    c.button(238, 103, 143, "+  Add videos", true, 10);
+    c.button(393, 103, 145, "Clear waiting", false, 18);
+    c.text(555, 110, 180, 14, DIM, &format!("{n} in queue"), false);
+    c.button(763, 103, 90, "Top", false, 112);
+    c.button(865, 103, 76, "Grid", !LIST, 110);
+    c.button(950, 103, 74, "List", LIST, 111);
+    let columns = if LIST { 1 } else { 3 };
+    let pitch = if LIST { 55 } else { 219 };
+    let rows = (n as i32 + columns - 1) / columns;
+    MAX = (rows * pitch - 438).max(0);
+    TOP = TOP.clamp(0, MAX);
+    if n == 0 {
+        c.text(
+            252,
+            188,
+            690,
+            20,
+            DIM,
+            "No waiting jobs. Add videos to begin.",
+            false,
+        );
+        return;
+    }
+    let dc = SaveDC(c.dc);
+    IntersectClipRect(c.dc, 230, 154, 1010, 592);
+    for (i, (idx, j)) in v.iter().enumerate() {
+        let y = 156 + (i as i32 / columns) * pitch - TOP;
+        if y >= 592 || y + pitch <= 154 {
+            continue;
+        }
+        let x = 238 + (i as i32 % columns) * 258;
+        let width = if LIST { 762 } else { 246 };
+        let height = pitch - 10;
+        let active = j.status == "Running";
+        let col = if active { 0x123337 } else { PANEL };
+        c.rect(x, y, width, height, col, 20);
+        let mut title = name(&j.path);
+        if title.starts_with("Call-of-Duty__") {
+            title = title
+                .trim_start_matches("Call-of-Duty__")
+                .replace(".mp4", "")
+                .replace("__", "   ·   ")
+        }
+        let status = if active {
+            let m = meter().lock().unwrap();
+            if s.stage.starts_with("Encoding") {
+                format!("{}%   {}", percent(&m), m.codec)
+            } else if s.stage.contains("Verifying") || s.stage.contains("final") {
+                "Verifying".into()
+            } else {
+                "Sampling".into()
+            }
+        } else {
+            "Queued".into()
+        };
+        if LIST {
+            picture(c, j, x + 6, y + 4, 66, 37, 0);
+            c.text(x + 85, y + 10, 431, 15, FG, &name(&j.path), true);
+            c.text(x + 532, y + 11, 96, 13, DIM, CODECS[j.opt.codec], false);
+            c.text(
+                x + 637,
+                y + 10,
+                119,
+                14,
+                if active { MINT } else { DIM },
+                &status,
+                true,
+            );
+        } else {
+            picture(c, j, x + 7, y + 7, 232, 130, 0);
+            c.rect(
+                x + 15,
+                y + 15,
+                if active { 108 } else { 82 },
+                26,
+                if active { MINT } else { 0x101826 },
+                15,
+            );
+            c.text(
+                x + 25,
+                y + 17,
+                102,
+                13,
+                if active { BG } else { FG },
+                &status,
+                true,
+            );
+            if active {
+                let m = meter().lock().unwrap();
+                let end = percent(&m) * 232 / 100;
+                if end > 0 {
+                    c.rect(x + 7, y + 133, end, 4, MINT, 3)
+                }
+            }
+            c.text(x + 13, y + 143, 219, 15, FG, &title, true);
+            let label = if lab::classify(&j.path) == "Call of Duty" {
+                "Call of Duty"
+            } else {
+                PROFILES[j.opt.profile]
+            };
+            c.text(
+                x + 13,
+                y + 171,
+                219,
+                13,
+                DIM,
+                &format!(
+                    "{}   •   {}   •   {} bit",
+                    label, CODECS[j.opt.codec], j.opt.depth
+                ),
+                false,
+            )
+        }
+        let top = y.max(154);
+        let bottom = (y + height).min(592);
+        if bottom > top {
+            hit(
+                x,
+                top,
+                width,
+                bottom - top,
+                if active { 113 } else { 30000 + *idx as i32 },
+            )
+        }
+    }
+    RestoreDC(c.dc, dc);
+    if MAX > 0 {
+        THUMB = (438 * 438 / (MAX + 438)).max(30);
+        let start = 154 + TOP * (438 - THUMB) / MAX;
+        c.rect(1016, 154, 6, 438, LINE, 6);
+        c.rect(1015, start, 8, THUMB, 0x8cafbe, 8);
+        hit(1007, 154, 25, 438, 119)
+    }
+}
+
+pub unsafe fn convert(c: &Canvas, s: &State) {
+    let m = meter().lock().unwrap().clone();
+    let job = s.active.map(|i| &s.d.jobs[i]);
+    let paused = PAUSE.load(SeqCst) || !s.hold.is_empty();
+    let encoding = s.stage.starts_with("Encoding");
+    let validating = s.stage.starts_with("Verifying") || s.stage.contains("final");
+    let phase = if validating {
+        2
+    } else if encoding {
+        1
+    } else {
+        0
+    };
+    let pct = percent(&m);
+    c.rect(238, 104, 787, 342, PANEL, 26);
+    if let Some(j) = job {
+        let sec = if m.time > 0. {
+            ((m.time.min((m.duration - 0.6).max(0.)) / 3.).floor() * 3.) as u32
+        } else {
+            0
+        };
+        picture(c, j, 253, 120, 358, 201, sec);
+        c.rect(264, 131, 128, 28, 0x101826, 14);
+        c.text(
+            274,
+            134,
+            113,
+            13,
+            MINT,
+            &format!("Source   {}", stamp(sec as f64)),
+            true,
+        );
+        c.text(632, 119, 373, 18, FG, &name(&j.path), true);
+        c.text(632, 152, 370, 14, DIM, &m.format, false);
+        let title = if paused {
+            "On hold".into()
+        } else if encoding {
+            format!("{pct}%")
+        } else if validating {
+            "Checking".into()
+        } else {
+            "Sampling".into()
+        };
+        c.text(629, 176, 365, 37, MINT, &title, true);
+        c.text(632, 230, 372, 15, FG, &s.stage, true);
+        let label = if encoding {
+            format!(
+                "{} / {}   •   {:.1} fps   •   {:.2}×",
+                stamp(m.time),
+                stamp(m.duration),
+                m.fps,
+                m.speed
+            )
+        } else {
+            profile(&j.opt)
+        };
+        c.text(632, 262, 371, 14, DIM, &label, false);
+        let eta = if encoding && m.speed > 0. && !paused {
+            format!(
+                "~{} left to encode",
+                stamp((m.duration - m.time).max(0.) / m.speed)
+            )
+        } else {
+            "".into()
+        };
+        c.text(632, 292, 375, 14, MINT, &eta, true);
+        let mut marks = vec![0; 52];
+        let max = m.trail.iter().copied().fold(1f64, f64::max);
+        for (i, &v) in m.trail.iter().rev().enumerate() {
+            marks[51 - i] = (v / max * 22.) as i32
+        }
+        for (i, h) in marks.iter().enumerate() {
+            c.rect(
+                256 + i as i32 * 7,
+                354 - h,
+                4,
+                h + 3,
+                if *h > 0 { 0x66cebf } else { 0x42556a },
+                3,
+            )
+        }
+        c.text(
+            632,
+            329,
+            370,
+            14,
+            DIM,
+            &format!("Frame {}    •    {} written", m.frame, size(m.bytes)),
+            false,
+        );
+        for (i, title) in ["Analyze", "Encode", "Verify"].iter().enumerate() {
+            let x = 256 + i as i32 * 254;
+            c.rect(x, 379, 241, 7, LINE, 6);
+            let fill = if phase > i {
+                241
+            } else if phase == i && i == 1 {
+                241 * pct / 100
+            } else {
+                0
+            };
+            if fill > 0 {
+                c.rect(x, 379, fill, 7, MINT, 6)
+            }
+            c.text(
+                x,
+                394,
+                236,
+                14,
+                if i <= phase { MINT } else { DIM },
+                &format!(
+                    "{}  {}",
+                    if i < phase {
+                        "✓"
+                    } else if i == phase {
+                        "●"
+                    } else {
+                        "○"
+                    },
+                    title
+                ),
+                true,
+            )
+        }
+    } else {
+        c.text(266, 165, 700, 26, FG, "Ready for your next recording", true);
+        c.text(
+            266,
+            218,
+            700,
+            16,
+            DIM,
+            "Add a clip or choose a folder. Live previews and encoder progress appear here.",
+            false,
+        );
+        c.button(266, 274, 180, "Batch settings", false, 115)
+    }
+    let next = s.d.jobs.iter().find(|j| j.status == "Queued");
+    c.text(240, 460, 100, 13, MINT, "UP NEXT", true);
+    c.text(
+        329,
+        458,
+        686,
+        15,
+        FG,
+        &next
+            .map(|j| name(&j.path))
+            .unwrap_or("No waiting jobs".into()),
+        false,
+    );
+    c.text(
+        240,
+        495,
+        780,
+        14,
+        DIM,
+        &format!("New jobs   /   {}", profile(&s.d.opt)),
+        false,
+    );
+    c.button(238, 545, 144, "Add videos", true, 10);
+    c.button(394, 545, 144, "Add folder", false, 11);
+    c.button(550, 545, 152, "Job queue", false, 2);
+    c.button(714, 545, 165, "Batch settings", false, 115);
+}
+
+fn nice(v: f64) -> f64 {
+    if v <= 0. {
+        return 1.;
+    }
+    let scale = 10f64.powf(v.log10().floor());
+    [1., 1.25, 1.5, 2., 2.5, 3., 4., 5., 6., 8., 10.]
+        .into_iter()
+        .map(|n| n * scale)
+        .find(|n| *n >= v)
+        .unwrap_or(v)
+}
+fn tick(n: f64) -> String {
+    if n == 0. {
+        return "0".into();
+    }
+    format!("{n:.5}")
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .into()
+}
+fn blend(a: u32, b: u32, f: f64) -> u32 {
+    let mut v = 0;
+    for k in [0, 8, 16] {
+        v |=
+            ((((a >> k) & 255) as f64 * (1. - f) + ((b >> k) & 255) as f64 * f).round() as u32) << k
+    }
+    v
+}
+fn totals(d: &Data) -> Vec<(u64, u64)> {
+    let mut jobs: Vec<_> = d.jobs.iter().filter(|j| done(j)).collect();
+    jobs.sort_by_key(|j| j.time);
+    let mut points = vec![(0, 0)];
+    for j in jobs {
+        let (a, b) = *points.last().unwrap();
+        points.push((a + j.before, b + j.after))
+    }
+    points
+}
+pub unsafe fn chart(c: &Canvas, h: HWND, d: &Data) {
+    const RED: u32 = 0xff666f;
+    const BLUE: u32 = 0x519bff;
+    let points = totals(d);
+    let n = points.len() - 1;
+    let (before, after) = points[n];
+    let saved = before.saturating_sub(after);
+    let top = nice(before as f64 / 1e9 * 1.055);
+    c.rect(238, 100, 385, 110, 0x123337, 23);
+    c.rect(635, 100, 188, 110, PANEL, 23);
+    c.rect(835, 100, 190, 110, PANEL, 23);
+    c.text(259, 112, 330, 13, MINT, "LIFETIME SIZE SAVINGS", true);
+    c.text(257, 142, 235, 35, FG, &size(saved), true);
+    c.text(
+        488,
+        152,
+        126,
+        16,
+        MINT,
+        &format!("{:.1}% less", saved as f64 * 100. / before.max(1) as f64),
+        true,
+    );
+    c.text(651, 112, 165, 13, DIM, "CONVERTED", true);
+    c.text(651, 144, 160, 31, FG, &n.to_string(), true);
+    let secs: f64 = d.jobs.iter().filter(|x| done(x)).map(|x| x.seconds).sum();
+    c.text(853, 112, 150, 13, DIM, "FOOTAGE", true);
+    c.text(
+        851,
+        144,
+        162,
+        30,
+        FG,
+        &if secs >= 3600. {
+            format!("{:.1} hr", secs / 3600.)
+        } else {
+            format!("{} min", (secs / 60.).round() as u64)
+        },
+        true,
+    );
+    c.rect(238, 222, 787, 288, PANEL, 24);
+    c.text(257, 234, 231, 18, FG, "Cumulative size", true);
+    for (x, color, label, num) in [
+        (508, RED, "Original", before),
+        (747, BLUE, "Converted", after),
+    ] {
+        c.rect(x, 247, 19, 4, color, 4);
+        c.text(
+            x + 26,
+            237,
+            203,
+            14,
+            FG,
+            &format!("{label}   {}", size(num)),
+            true,
+        )
+    }
+    let (l, t, width, height) = (317, 286, 671, 161);
+    let bottom = t + height;
+    let mut pixels = vec![0u32; ((width + 1) * (height + 1)) as usize];
+    let coords = |x: f64| {
+        let u = x * n as f64 / width as f64;
+        let i = (u.floor() as usize).min(n);
+        let j = (i + 1).min(n);
+        let f = |a: u64, b: u64| {
+            height as f64 * (1. - (a as f64 + (b - a) as f64 * (u - i as f64)) / 1e9 / top)
+        };
+        (f(points[i].0, points[j].0), f(points[i].1, points[j].1))
+    };
+    for x in 0..=width {
+        let (a, b) = coords(x as f64);
+        for y in 0..=height {
+            let u = y as f64;
+            let mut color = blend(0x1c2b40, 0x152235, u / height as f64);
+            if u > a && u < b {
+                color = blend(0x452e44, 0x263c5d, (u - a) / (b - a))
+            }
+            if u >= b {
+                color = blend(color, 0x235cb4, 0.22 * (1. - (u - b) / height as f64))
+            }
+            if y % 40 == 0 || y == height {
+                color = blend(color, 0xa0c4da, 0.16)
+            }
+            if n > 0 {
+                for (k, col) in [(a, RED), (b, BLUE)] {
+                    color = blend(color, col, (1.95 - (u - k).abs()).clamp(0., 1.))
+                }
+            }
+            pixels[(y * (width + 1) + x) as usize] = color;
+        }
+    }
+    let mut bi: BITMAPINFO = zeroed();
+    bi.bmiHeader.biSize = 40;
+    bi.bmiHeader.biWidth = width + 1;
+    bi.bmiHeader.biHeight = -(height + 1);
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    StretchDIBits(
+        c.dc,
+        l,
+        t,
+        width + 1,
+        height + 1,
+        0,
+        0,
+        width + 1,
+        height + 1,
+        pixels.as_ptr() as _,
+        &bi,
+        DIB_RGB_COLORS,
+        SRCCOPY,
+    );
+    c.text(258, 257, 54, 12, DIM, "GB", true);
+    for i in 0..5 {
+        c.text(
+            258,
+            t + 40 * i - 11,
+            58,
+            12,
+            DIM,
+            &tick(top * (4 - i) as f64 / 4.),
+            false,
+        )
+    }
+    let ticks = n.min(7);
+    for i in 0..=ticks {
+        let count = (i * n + ticks / 2) / ticks.max(1);
+        let x = l + (count * width as usize / n.max(1)) as i32;
+        c.text(
+            x - 4 - (count.to_string().len() as i32 - 1) * 3,
+            bottom + 2,
+            61,
+            12,
+            DIM,
+            &count.to_string(),
+            false,
+        )
+    }
+    c.text(594, 478, 235, 13, DIM, "Videos converted", true);
+    if n == 0 {
+        c.text(
+            432,
+            349,
+            537,
+            16,
+            FG,
+            "Your first verified conversion will start both lines.",
+            true,
+        );
+        return;
+    }
+    let mut pt: POINT = zeroed();
+    GetCursorPos(&mut pt);
+    ScreenToClient(h, &mut pt);
+    let hovering = (l..=l + width).contains(&pt.x) && (t..=bottom).contains(&pt.y);
+    let k = if hovering {
+        ((pt.x - l) as f64 * n as f64 / width as f64).round() as usize
+    } else {
+        n
+    };
+    let x = l + (k as f64 * width as f64 / n as f64).round() as i32;
+    if hovering {
+        c.rect(x, t, 1, height, DIM, 0)
+    }
+    for (value, col) in [(points[k].0, RED), (points[k].1, BLUE)] {
+        let y = bottom - (value as f64 / 1e9 / top * height as f64).round() as i32;
+        c.rect(x - 6, y - 6, 12, 12, BG, 12);
+        c.rect(x - 4, y - 4, 8, 8, col, 8)
+    }
+    if hovering {
+        let tx = if x > 756 { x - 222 } else { x + 12 };
+        c.rect(tx, 296, 208, 128, PANEL, 17);
+        c.text(tx + 13, 303, 183, 15, FG, &format!("{k} videos"), true);
+        for (i, (label, val, col)) in [
+            ("Original", points[k].0, RED),
+            ("Converted", points[k].1, BLUE),
+            ("Saved", points[k].0 - points[k].1, MINT),
+        ]
+        .iter()
+        .enumerate()
+        {
+            c.text(
+                tx + 13,
+                332 + i as i32 * 27,
+                183,
+                14,
+                *col,
+                &format!("{label}   {}", size(*val)),
+                true,
+            )
+        }
+    }
+}
+#[test]
+fn ordered_totals() {
+    let mut d = Data::default();
+    for (t, s, a, b) in [
+        (2, "Replaced", 8, 6),
+        (1, "Saved", 9, 5),
+        (3, "Skipped", 9, 9),
+    ] {
+        d.jobs.push(Job {
+            time: t,
+            status: s.into(),
+            before: a,
+            after: b,
+            ..Default::default()
+        })
+    }
+    assert_eq!(totals(&d), vec![(0, 0), (9, 5), (17, 11)])
+}
+#[test]
+fn progress_values() {
+    reset();
+    meter().lock().unwrap().duration = 80.;
+    parse(&b"out_time_us=20000000\nspeed=1.5x\nframe=600\nprogress=continue\n"[..]);
+    let m = meter().lock().unwrap();
+    assert_eq!(percent(&m), 25);
+    assert_eq!(m.frame, 600);
+    assert_eq!(m.speed, 1.5)
+}
