@@ -62,3 +62,9 @@ Fallback locations are ffmpeg.exe and ffprobe.exe under C:\Program Files\Lian-Li
 Build with stable Rust on Windows x64 using cargo build --release --locked. Run cargo test --locked for unit tests including a disposable text-file recycling test. With the UI closed, BitWiseVideo.exe --check runs synthetic conversions and a benchmark, writing check.txt under the data folder. The test can defer for game or resource protection. It uses deliberately permissive quality thresholds to test code paths. These are not recommended library settings.
 
 
+
+## Library and folder presets
+
+Library displays completed video conversions from local history and opens the output at its saved path. No extra copies are created. Grid and List show the newest videos first. In-app playback uses the optional 64-bit VLC 3 desktop runtime installed in its default Windows directory. Choose a video to play, click the timeline to seek and use Back to library to stop.
+
+Add folder prompts for a preset for that batch. Watch folder stores its own preset for incoming clips. Change it from the dropdown on that folder’s row. Existing jobs keep their assigned settings until you explicitly apply a batch preset. Selecting a folder preset leaves the folder’s codec, audio and original-file handling unchanged.

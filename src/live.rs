@@ -417,7 +417,7 @@ pub unsafe fn lift(c: &Canvas, h: HWND) {
             return;
         }
         let old = SaveDC(c.dc);
-        if PAGE == 2 && y > 145 {
+        if matches!(PAGE, 2 | 10) && y > 145 {
             IntersectClipRect(c.dc, 230, 152, 1030, 598);
         }
         let reg = CreateRoundRectRgn(x, y - 3, r + 1, b - 2, 15, 15);
@@ -434,17 +434,41 @@ pub unsafe fn scroll(y: i32) {
         .clamp(0., MAX as f64) as i32
 }
 pub unsafe fn queue_page(c: &Canvas, s: &State) {
+    let library = PAGE == 10;
     let mut v: Vec<_> =
         s.d.jobs
             .iter()
             .enumerate()
-            .filter(|(_, j)| matches!(&*j.status, "Queued" | "Running"))
+            .filter(|(_, j)| {
+                if library {
+                    library::included(j)
+                } else {
+                    matches!(&*j.status, "Queued" | "Running")
+                }
+            })
             .collect();
-    v.sort_by_key(|(_, j)| j.status != "Running");
+    if library {
+        v.sort_by_key(|(_, j)| std::cmp::Reverse(j.time));
+    } else {
+        v.sort_by_key(|(_, j)| j.status != "Running");
+    }
     let n = v.len();
-    c.button(238, 103, 143, "+  Add videos", true, 10);
-    c.button(393, 103, 145, "Clear waiting", false, 18);
-    c.text(555, 110, 180, 14, DIM, &format!("{n} in queue"), false);
+    if library {
+        let bytes = v.iter().map(|(_, j)| j.after).sum();
+        c.text(
+            238,
+            108,
+            502,
+            17,
+            MINT,
+            &format!("{n} videos   •   {}   •   Newest first", size(bytes)),
+            true,
+        );
+    } else {
+        c.button(238, 103, 143, "+  Add videos", true, 10);
+        c.button(393, 103, 145, "Clear waiting", false, 18);
+        c.text(555, 110, 180, 14, DIM, &format!("{n} in queue"), false);
+    }
     c.button(763, 103, 90, "Top", false, 112);
     c.button(865, 103, 76, "Grid", !LIST, 110);
     c.button(950, 103, 74, "List", LIST, 111);
@@ -460,7 +484,11 @@ pub unsafe fn queue_page(c: &Canvas, s: &State) {
             690,
             20,
             DIM,
-            "No waiting jobs. Add videos to begin.",
+            if library {
+                "Completed video conversions will appear here."
+            } else {
+                "No waiting jobs. Add videos to begin."
+            },
             false,
         );
         return;
@@ -475,6 +503,15 @@ pub unsafe fn queue_page(c: &Canvas, s: &State) {
         let x = 238 + (i as i32 % columns) * 258;
         let width = if LIST { 762 } else { 246 };
         let height = pitch - 10;
+        let mut item;
+        let j = if library {
+            item = (**j).clone();
+            item.path = item.output.clone();
+            item.key = format!("library:{}:{}", item.time, item.output);
+            &item
+        } else {
+            *j
+        };
         let active = j.status == "Running";
         let col = if active { 0x123337 } else { PANEL };
         c.rect(x, y, width, height, col, 20);
@@ -485,7 +522,9 @@ pub unsafe fn queue_page(c: &Canvas, s: &State) {
                 .replace(".mp4", "")
                 .replace("__", "   ·   ")
         }
-        let status = if active {
+        let status = if library {
+            format!("▶  {}", stamp(j.seconds))
+        } else if active {
             let m = meter().lock().unwrap();
             if s.stage.starts_with("Encoding") {
                 format!("{}%   {}", percent(&m), m.codec)
@@ -500,7 +539,19 @@ pub unsafe fn queue_page(c: &Canvas, s: &State) {
         if LIST {
             picture(c, j, x + 6, y + 4, 66, 37, 0);
             c.text(x + 85, y + 10, 431, 15, FG, &name(&j.path), true);
-            c.text(x + 532, y + 11, 96, 13, DIM, CODECS[j.opt.codec], false);
+            c.text(
+                x + 532,
+                y + 11,
+                96,
+                13,
+                DIM,
+                if library {
+                    &j.codec
+                } else {
+                    CODECS[j.opt.codec]
+                },
+                false,
+            );
             c.text(
                 x + 637,
                 y + 10,
@@ -548,10 +599,14 @@ pub unsafe fn queue_page(c: &Canvas, s: &State) {
                 219,
                 13,
                 DIM,
-                &format!(
-                    "{}   •   {}   •   {} bit",
-                    label, CODECS[j.opt.codec], j.opt.depth
-                ),
+                &if library {
+                    format!("{}  •  {}  •  {}", label, j.codec, size(j.after))
+                } else {
+                    format!(
+                        "{}   •   {}   •   {} bit",
+                        label, CODECS[j.opt.codec], j.opt.depth
+                    )
+                },
                 false,
             )
         }
@@ -563,7 +618,13 @@ pub unsafe fn queue_page(c: &Canvas, s: &State) {
                 top,
                 width,
                 bottom - top,
-                if active { 113 } else { 30000 + *idx as i32 },
+                if library {
+                    1_000_000 + *idx as i32
+                } else if active {
+                    113
+                } else {
+                    30000 + *idx as i32
+                },
             )
         }
     }
@@ -881,59 +942,91 @@ pub unsafe fn chart(c: &Canvas, h: HWND, d: &Data) {
     }
     let (l, t, width, height) = (317, 286, 671, 161);
     let bottom = t + height;
-    let mut pixels = vec![0u32; ((width + 1) * (height + 1)) as usize];
-    let coords = |x: f64| {
-        let u = x * n as f64 / width as f64;
-        let i = (u.floor() as usize).min(n);
-        let j = (i + 1).min(n);
-        let f = |a: u64, b: u64| {
-            height as f64 * (1. - (a as f64 + (b - a) as f64 * (u - i as f64)) / 1e9 / top)
-        };
-        (f(points[i].0, points[j].0), f(points[i].1, points[j].1))
-    };
-    for x in 0..=width {
-        let (a, b) = coords(x as f64);
-        for y in 0..=height {
-            let u = y as f64;
-            let mut color = blend(0x1c2b40, 0x152235, u / height as f64);
-            if u > a && u < b {
-                color = blend(0x452e44, 0x263c5d, (u - a) / (b - a))
-            }
-            if u >= b {
-                color = blend(color, 0x235cb4, 0.22 * (1. - (u - b) / height as f64))
-            }
-            if y % 40 == 0 || y == height {
-                color = blend(color, 0xa0c4da, 0.16)
-            }
-            if n > 0 {
-                for (k, col) in [(a, RED), (b, BLUE)] {
-                    color = blend(color, col, (1.95 - (u - k).abs()).clamp(0., 1.))
+    // Rasterize at the physical viewport size. Hover changes only the overlay.
+    let mut extent = [
+        POINT { x: l, y: t },
+        POINT {
+            x: l + width,
+            y: t + height,
+        },
+    ];
+    LPtoDP(c.dc, extent.as_mut_ptr(), 2);
+    let (pw, ph) = (
+        (extent[1].x - extent[0].x).max(1),
+        (extent[1].y - extent[0].y).max(1),
+    );
+    thread_local! {static GRAPH:std::cell::RefCell<(i32,i32,Vec<(u64,u64)>,Vec<u32>)>=Default::default();}
+    GRAPH.with(|cache| {
+        let mut entry = cache.borrow_mut();
+        let (width, height) = (pw, ph);
+        if entry.0 != pw || entry.1 != ph || entry.2 != points {
+            let mut pixels = vec![0u32; ((width + 1) * (height + 1)) as usize];
+            let coords = |x: f64| {
+                let u = x * n as f64 / width as f64;
+                let i = (u.floor() as usize).min(n);
+                let j = (i + 1).min(n);
+                let f = |a: u64, b: u64| {
+                    height as f64 * (1. - (a as f64 + (b - a) as f64 * (u - i as f64)) / 1e9 / top)
+                };
+                (f(points[i].0, points[j].0), f(points[i].1, points[j].1))
+            };
+            for x in 0..=width {
+                let (a, b) = coords(x as f64);
+                for y in 0..=height {
+                    let u = y as f64;
+                    let mut color = blend(0x1c2b40, 0x152235, u / height as f64);
+                    if u > a && u < b {
+                        color = blend(0x452e44, 0x263c5d, (u - a) / (b - a))
+                    }
+                    if u >= b {
+                        color = blend(color, 0x235cb4, 0.22 * (1. - (u - b) / height as f64))
+                    }
+                    if (y * 4 + 2) % height < 4 {
+                        color = blend(color, 0xa0c4da, 0.16)
+                    }
+                    if n > 0 {
+                        for (k, col) in [(a, RED), (b, BLUE)] {
+                            color = blend(
+                                color,
+                                col,
+                                (1.45 * height as f64 / 161. + 0.5 - (u - k).abs()).clamp(0., 1.),
+                            )
+                        }
+                    }
+                    pixels[(y * (width + 1) + x) as usize] = color;
                 }
             }
-            pixels[(y * (width + 1) + x) as usize] = color;
+
+            *entry = (pw, ph, points.clone(), pixels);
         }
-    }
-    let mut bi: BITMAPINFO = zeroed();
-    bi.bmiHeader.biSize = 40;
-    bi.bmiHeader.biWidth = width + 1;
-    bi.bmiHeader.biHeight = -(height + 1);
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    StretchDIBits(
-        c.dc,
-        l,
-        t,
-        width + 1,
-        height + 1,
-        0,
-        0,
-        width + 1,
-        height + 1,
-        pixels.as_ptr() as _,
-        &bi,
-        DIB_RGB_COLORS,
-        SRCCOPY,
-    );
+        let pixels = &entry.3;
+        let saved = SaveDC(c.dc);
+        SetMapMode(c.dc, MM_TEXT);
+        SetViewportOrgEx(c.dc, 0, 0, null_mut());
+        let mut bi: BITMAPINFO = zeroed();
+        bi.bmiHeader.biSize = 40;
+        bi.bmiHeader.biWidth = width + 1;
+        bi.bmiHeader.biHeight = -(height + 1);
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        StretchDIBits(
+            c.dc,
+            extent[0].x,
+            extent[0].y,
+            width + 1,
+            height + 1,
+            0,
+            0,
+            width + 1,
+            height + 1,
+            pixels.as_ptr() as _,
+            &bi,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
+
+        RestoreDC(c.dc, saved);
+    });
     c.text(258, 257, 54, 12, DIM, "GB", true);
     for i in 0..5 {
         c.text(

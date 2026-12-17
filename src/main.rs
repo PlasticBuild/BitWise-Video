@@ -1089,7 +1089,19 @@ fn watch() {
                     next.insert(k, start);
                 }
             }
-            queue(ready, r.opt, "Convert", true)
+            if !ready.is_empty() {
+                let rule = state()
+                    .lock()
+                    .unwrap()
+                    .d
+                    .rules
+                    .iter()
+                    .find(|v| v.enabled && v.path == r.path)
+                    .cloned();
+                if let Some(current) = rule {
+                    queue(ready, current.opt, "Convert", true)
+                }
+            }
         }
         prev = next;
         thread::sleep(Duration::from_secs(15));
@@ -1339,6 +1351,7 @@ extern "system" {
 
 const PDH_FMT_NOCAP100: u32 = 0x8000;
 mod lab;
+mod library;
 mod live;
 mod studio;
 mod update;
@@ -1663,7 +1676,7 @@ static mut PAGE: i32 = 0;
 static mut OFFSET: usize = 0;
 static mut EDIT: HWND = null_mut();
 static mut FIELD: i32 = 0;
-const TABS: [&str; 10] = [
+const TABS: [&str; 11] = [
     "Overview",
     "Convert",
     "Job queue",
@@ -1674,6 +1687,7 @@ const TABS: [&str; 10] = [
     "Compare",
     "Advanced",
     "About",
+    "Library",
 ];
 fn profile(o: &Opt) -> String {
     format!(
@@ -1825,14 +1839,14 @@ unsafe fn paint(h: HWND) {
     c.text(62, 48, 130, 11, MINT, "V I D E O", true);
     let pending = d.jobs.iter().filter(|j| j.status == "Queued").count();
     for (i, t) in TABS.iter().enumerate() {
-        let y = 92 + i as i32 * 47;
+        let y = 87 + i as i32 * 45;
         let on = PAGE == i as i32;
         if on {
             c.rect(14, y, 177, 42, 0x1e393e, 14);
             c.rect(14, y + 10, 3, 22, MINT, 3)
         }
         c.text(33, y + 8, 149, 16, if on { MINT } else { FG }, t, on);
-        hit(14, y, 177, 42, i as i32)
+        hit(14, y, 177, 42, if i == 10 { 118 } else { i as i32 })
     }
     c.text(25, 590, 160, 12, DIM, "LOCAL PROCESSING", true);
     c.text(25, 617, 160, 14, FG, &format!("{} waiting", pending), false);
@@ -1856,9 +1870,10 @@ unsafe fn paint(h: HWND) {
             "Lifetime conversion totals on this computer",
             if live::SETTINGS{"Presets update the batch. Other settings default to new jobs."}else{"Live source preview and encoding progress. Verification follows encoding."},
             "Scroll through upcoming videos. Select the running clip to see live progress.",
-            "Rules use a snapshot of your conversion settings. Existing files are ignored.",
+            "Choose a preset per folder. Changes apply to new files only.",
             "Select an entry for verification results and comparison scores.",
             "Automatic pauses apply to manual and watched jobs.","Performance, recovery and library tools. Click a tile to change its setting or run a tool.","Original on the left, export on the right. Drag the divider to inspect the same frame.","Advanced controls apply to new jobs. Enter zero to disable a numeric override.","Version, software updates and Windows integration.",
+            if library::PLAYING.load(SeqCst){"Click the timeline to seek."}else{"Select a video to play it here. Videos stay in their existing folders."},
         ][PAGE as usize],
         false,
     );
@@ -1866,7 +1881,9 @@ unsafe fn paint(h: HWND) {
         c.button(790, 24, 99, "Live", !live::SETTINGS, 113);
         c.button(899, 24, 127, "Settings", live::SETTINGS, 115);
     }
-    if PAGE == 2 {
+    if PAGE == 10 && library::PLAYING.load(SeqCst) {
+        library::draw(&c)
+    } else if PAGE == 2 || PAGE == 10 {
         live::queue_page(&c, &s)
     } else if PAGE == 9 {
         update::draw(&c)
@@ -2057,8 +2074,16 @@ unsafe fn paint(h: HWND) {
             c.rect(238, y, 787, 56, PANEL, 12);
             if rules {
                 let r = &d.rules[i];
-                c.text(252, y + 1, 557, 15, FG, &r.path, true);
-                c.text(252, y + 25, 565, 13, DIM, &profile(&r.opt), false);
+                c.text(252, y + 1, 366, 15, FG, &r.path, true);
+                c.text(252, y + 25, 366, 13, DIM, &profile(&r.opt), false);
+                c.button(
+                    624,
+                    y + 8,
+                    186,
+                    &format!("{}  ▾", PROFILES[r.opt.profile]),
+                    false,
+                    5000 + i as i32,
+                );
                 c.button(
                     820,
                     y + 8,
@@ -2302,6 +2327,38 @@ unsafe fn apply(h: HWND, cancel: bool) {
 fn showfile(p: &str) {
     let _ = Command::new("explorer.exe").arg(p).spawn();
 }
+fn folder_preset(o: &mut Opt, index: usize) {
+    set_profile(o, index);
+    o.adaptive = false;
+}
+#[test]
+fn independent_folder_presets() {
+    let mut d = Data::default();
+    for profile in [4, 2] {
+        let mut opt = Opt {
+            adaptive: true,
+            recycle: true,
+            codec: 1,
+            ..Default::default()
+        };
+        folder_preset(&mut opt, profile);
+        d.rules.push(Rule {
+            path: format!("folder{profile}"),
+            opt,
+            enabled: true,
+        });
+    }
+    let mut saved: Data = serde_json::from_slice(&serde_json::to_vec(&d).unwrap()).unwrap();
+    folder_preset(&mut saved.rules[0].opt, 0);
+    let a = &saved.rules[0].opt;
+    let b = &saved.rules[1].opt;
+    assert_eq!(
+        (a.profile, a.rate, a.adaptive, a.codec, a.recycle),
+        (0, 7200, false, 1, true)
+    );
+    assert_eq!((b.profile, b.rate, b.quality), (2, 11000, 95));
+    assert_eq!(d.rules[0].opt.profile, 4);
+}
 fn set_profile(o: &mut Opt, index: usize) {
     o.profile = index;
     if index != 6 {
@@ -2366,7 +2423,12 @@ fn restart_gate() {
     assert_eq!(s.d.jobs[0].opt.rate, 4400);
     assert!(!update_batch(&mut s, &o));
 }
-unsafe fn choose_profile(h: HWND, footer: bool, current: usize) -> Option<usize> {
+unsafe fn choose_profile(
+    h: HWND,
+    footer: bool,
+    current: usize,
+    folder: Option<&str>,
+) -> Option<usize> {
     let menu = CreatePopupMenu();
     if menu.is_null() {
         return None;
@@ -2375,7 +2437,10 @@ unsafe fn choose_profile(h: HWND, footer: bool, current: usize) -> Option<usize>
         menu,
         MF_DISABLED | MF_GRAYED,
         0,
-        w("Queue + new jobs • restarts active encode").as_ptr(),
+        w(&folder
+            .map(|p| format!("Folder preset • {}", name(p).replace("&", "&&")))
+            .unwrap_or_else(|| "Queue + new jobs • restarts active encode".into()))
+        .as_ptr(),
     );
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     for (i, name) in PROFILES.iter().enumerate() {
@@ -2506,7 +2571,7 @@ unsafe fn click(h: HWND, id: i32) -> R<()> {
             let selected = if id == 116 {
                 None
             } else {
-                let Some(index) = choose_profile(h, id == 117, o.profile) else {
+                let Some(index) = choose_profile(h, id == 117, o.profile, None) else {
                     return Ok(());
                 };
                 Some(index)
@@ -2532,11 +2597,32 @@ unsafe fn click(h: HWND, id: i32) -> R<()> {
             SetTimer(h, 1, 500, None);
         }
         121..=126 => update::click(id)?,
-        0..=9 => {
+        130..=132 => {
+            library::control(id, 0);
+            if id == 130 {
+                SetTimer(h, 1, 500, None);
+            }
+        }
+        1_000_000.. => {
+            let path = {
+                let s = state().lock().unwrap();
+                let j =
+                    s.d.jobs
+                        .get((id - 1_000_000) as usize)
+                        .filter(|j| library::included(j))
+                        .ok_or("Video unavailable")?;
+                j.output.clone()
+            };
+            library::open(h, &path, false)?;
+            SetTimer(h, 1, 300, None);
+        }
+        0..=9 | 118 => {
+            library::close();
+            let id = if id == 118 { 10 } else { id };
             if id == 1 {
                 live::SETTINGS = false
             }
-            if id == 2 {
+            if id == 2 || id == 10 {
                 live::TOP = 0
             }
             if PAGE == 7 && id != 7 {
@@ -2548,7 +2634,7 @@ unsafe fn click(h: HWND, id: i32) -> R<()> {
                 1,
                 if id == 7 {
                     83
-                } else if id == 1 || id == 2 {
+                } else if id == 1 || id == 2 || id == 10 {
                     500
                 } else {
                     1500
@@ -2558,11 +2644,28 @@ unsafe fn click(h: HWND, id: i32) -> R<()> {
             OFFSET = 0
         }
         71..=88 => studio::click_tool(h, id)?,
+        5000..=9999 => {
+            let idx = (id - 5000) as usize;
+            let rule = state().lock().unwrap().d.rules[idx].clone();
+            if let Some(profile) = choose_profile(h, false, rule.opt.profile, Some(&rule.path)) {
+                let mut s = state().lock().unwrap();
+                let opt = &mut s.d.rules[idx].opt;
+                folder_preset(opt, profile);
+                save(&mut s);
+            }
+        }
         10..=14 => {
+            let mut o = o;
             let folder = id == 11 || id == 14;
             let mut paths = pick(h, folder)?;
             if paths.is_empty() {
                 return Ok(());
+            }
+            if folder {
+                let Some(profile) = choose_profile(h, false, o.profile, Some(&paths[0])) else {
+                    return Ok(());
+                };
+                folder_preset(&mut o, profile);
             }
             if o.recycle&&matches!(id,10|11|14)&&!msg(h,&format!("Replace originals with verified lossy MP4s? {} Applies to future files in a new rule. Keep an independent backup.",if o.retain==0{"Originals go to the Recycle Bin.".into()}else{format!("Originals are held for {} days then recycled.",o.retain)}),true){return Ok(())}
             if folder {
@@ -2843,13 +2946,13 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
                 DestroyWindow(h);
             }
         }
-        WM_MOUSEWHEEL if PAGE == 2 => {
+        WM_MOUSEWHEEL if PAGE == 2 || (PAGE == 10 && !library::PLAYING.load(SeqCst)) => {
             let delta = ((a >> 16) as i16) as i32;
             live::TOP = (live::TOP - delta * (if live::LIST { 110 } else { 146 }) / 120)
                 .clamp(0, live::MAX);
             InvalidateRect(h, null(), 0);
         }
-        WM_KEYDOWN if PAGE == 2 => {
+        WM_KEYDOWN if PAGE == 2 || (PAGE == 10 && !library::PLAYING.load(SeqCst)) => {
             let inc = match a {
                 36 => -live::MAX,
                 35 => live::MAX,
@@ -2862,7 +2965,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
             live::TOP = (live::TOP + inc).clamp(0, live::MAX);
             InvalidateRect(h, null(), 0);
         }
-        WM_LBUTTONDOWN if PAGE == 2 => {
+        WM_LBUTTONDOWN if PAGE == 2 || (PAGE == 10 && !library::PLAYING.load(SeqCst)) => {
             let (x, y) = View::window(h).local(b as i16 as i32, (b >> 16) as i16 as i32);
             if live::lookup(x, y) == 119 {
                 live::DRAG = true;
@@ -2888,6 +2991,11 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
                     .find(|&&(l, t, r, b, _)| x >= l && x < r && y >= t && y < b)
                     .map(|v| v.4)
             });
+            if id == Some(133) {
+                library::control(133, x);
+                InvalidateRect(h, null(), 0);
+                return 0;
+            }
             if id == Some(87) {
                 studio::split(x)
             }
@@ -2932,9 +3040,11 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
             }
         }
         WM_SIZE if a == SIZE_MINIMIZED as usize => {
+            library::close();
             ShowWindow(h, SW_HIDE);
         }
         WM_SIZE => {
+            library::resize(h);
             position_editor(h);
             InvalidateRect(h, null(), 0);
         }
@@ -2960,6 +3070,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
             }
         }
         WM_DESTROY => {
+            library::close();
             tray(h, NIM_DELETE);
             PostQuitMessage(0);
         }
@@ -3024,7 +3135,7 @@ unsafe fn ui() {
         if let (Ok(a), Ok(b)) = (std::env::var("BW_WIDTH"), std::env::var("BW_HEIGHT")) {
             MoveWindow(h, 0, 0, a.parse().unwrap(), b.parse().unwrap(), 0);
         }
-        for i in 0..10 {
+        for i in 0..11 {
             PAGE = i;
             paint(h)
         }

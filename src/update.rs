@@ -240,7 +240,7 @@ fn install(tag: &str, bin: &[u8], sig: &[u8]) -> R<()> {
     Ok(())
 }
 pub fn swap() {
-    if PENDING.lock().unwrap().is_none()
+    if library::PLAYING.load(SeqCst) || PENDING.lock().unwrap().is_none()
         || EXIT.load(SeqCst)
         || studio::TASK.load(SeqCst)
         || blocked()
