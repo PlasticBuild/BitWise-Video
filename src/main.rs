@@ -1699,7 +1699,7 @@ unsafe fn paint(h: HWND) {
     }
     c.text(25, 590, 160, 12, DIM, "LOCAL PROCESSING", true);
     c.text(25, 617, 160, 14, FG, &format!("{} waiting", pending), false);
-    c.text(25, 642, 170, 12, DIM, "BitWise Video   /   0.3", false);
+    c.text(25, 642, 170, 12, DIM, concat!("BitWise Video   /   ", env!("CARGO_PKG_VERSION")), false);
     c.text(238, 20, 580, 30, FG, TABS[PAGE as usize], true);
     c.text(
         239,
@@ -2441,6 +2441,13 @@ unsafe fn tray(h: HWND, op: u32) {
     n.szTip[..t.len()].copy_from_slice(&t);
     Shell_NotifyIconW(op, &n);
 }
+unsafe fn style_caption(h: HWND) {
+    // Immersive dark controls, then Windows 11 caption and text in COLORREF order.
+    for (attr, value) in [(20, 1), (35, 0x402e15), (36, 0xffffff)] {
+        windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(h, attr, (&value as *const i32).cast(), 4);
+    }
+}
+
 unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
     match m {
         WM_PAINT => paint(h),
@@ -2627,6 +2634,7 @@ unsafe fn ui() {
     if h.is_null() {
         return;
     }
+    style_caption(h);
     live::LIST = state().lock().unwrap().d.list_view;
     if cfg!(debug_assertions) && std::env::args().any(|x| x == "--render") {
         for i in 0..10 {
