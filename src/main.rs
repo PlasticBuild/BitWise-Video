@@ -2758,12 +2758,22 @@ unsafe fn paint(h: HWND) {
                 true,
             );
         }
+        let counts = if rules { folder_counts(d) } else { Vec::new() };
         for i in OFFSET..len.min(OFFSET + 6) {
             let y = 160 + (i - OFFSET) as i32 * 63;
             c.rect(238, y, 787, 56, PANEL, 12);
             if rules {
                 let r = &d.rules[i];
-                c.text(252, y + 1, 250, 15, FG, &name(&r.path), true);
+                c.text(252, y + 1, 159, 15, FG, &name(&r.path), true);
+                c.text(
+                    415,
+                    y + 3,
+                    90,
+                    13,
+                    if counts[i] > 0 { MINT } else { DIM },
+                    &format!("{} waiting", counts[i]),
+                    true,
+                );
                 c.text(252, y + 25, 250, 13, DIM, &r.path, false);
                 c.button(
                     508,
@@ -3383,6 +3393,15 @@ fn source_rule(rules: &[Rule], file: &str) -> Option<usize> {
     }
     None
 }
+fn folder_counts(d: &Data) -> Vec<usize> {
+    let mut counts = vec![0; d.rules.len()];
+    for j in d.jobs.iter().filter(|j| waiting(j)) {
+        if let Some(i) = source_rule(&d.rules, &j.path) {
+            counts[i] += 1;
+        }
+    }
+    counts
+}
 enum FolderChange {
     Preset(usize),
     Speed(usize),
@@ -3451,12 +3470,14 @@ fn folder_queue_scope() {
             ..Default::default()
         });
     }
+    assert_eq!(folder_counts(&d), vec![2, 1]);
     update_folder(&mut d, 0, FolderChange::Speed(0));
     assert!(d.jobs[..2]
         .iter()
         .all(|j| j.opt.speed == 0 && j.opt.profile == 1));
     assert!(d.jobs[2..].iter().all(|j| j.opt.speed == 2));
     d.rules[0].opt.recursive = true;
+    assert_eq!(folder_counts(&d), vec![3, 1]);
     update_folder(&mut d, 0, FolderChange::Preset(4));
     let d: Data = serde_json::from_slice(&serde_json::to_vec(&d).unwrap()).unwrap();
     assert!(d.jobs[..3].iter().all(|j| j.opt.profile == 4

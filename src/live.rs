@@ -1273,13 +1273,24 @@ pub unsafe fn queue_page(c: &Canvas, s: &State, view: View) {
             picture(c, j, x + 6, y + 4, 66, 37, 0);
             c.text(
                 x + 85,
-                y + 10,
+                y + if waiting(j) { 0 } else { 10 },
                 if waiting(j) { 310 } else { 431 } + dx,
                 15,
                 FG,
                 &name(&j.path),
                 true,
             );
+            if waiting(j) {
+                c.text(
+                    x + 85,
+                    y + 22,
+                    310 + dx,
+                    13,
+                    DIM,
+                    PROFILES[j.opt.profile],
+                    false,
+                );
+            }
             c.text(
                 x + 532 + dx,
                 y + 11,
@@ -1321,6 +1332,23 @@ pub unsafe fn queue_page(c: &Canvas, s: &State, view: View) {
                 &status,
                 true,
             );
+            if waiting(j) {
+                let codec = match j.opt.codec {
+                    1 | 4 | 6 | 8 => "AV1",
+                    2 | 3 | 5 | 7 => "H.265",
+                    _ => "Smart",
+                };
+                c.rect(x + width - 125, y + 15, 110, 26, 0x101826, 15);
+                c.text(
+                    x + width - 116,
+                    y + 17,
+                    100,
+                    13,
+                    FG,
+                    &format!("{} • {} bit", codec, j.opt.depth),
+                    true,
+                );
+            }
             if active {
                 let m = meter().lock().unwrap();
                 let end = percent(&m) * (width - 14) / 100;
@@ -1337,13 +1365,13 @@ pub unsafe fn queue_page(c: &Canvas, s: &State, view: View) {
             c.text(
                 x + 13,
                 y + 171,
-                width - 27,
+                if waiting(j) { width - 125 } else { width - 27 },
                 13,
                 DIM,
                 &if library {
                     format!("{}  •  {}  •  {}", label, j.codec, size(j.after))
                 } else if waiting(j) {
-                    format!("{} • {} bit", CODECS[j.opt.codec], j.opt.depth)
+                    PROFILES[j.opt.profile].to_string()
                 } else {
                     format!(
                         "{}   •   {}   •   {} bit",
