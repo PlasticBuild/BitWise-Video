@@ -277,6 +277,86 @@ unsafe fn outline(dc: HDC, reg: HRGN, color: u32) {
     FrameRgn(dc, reg, brush, 1, 1);
     DeleteObject(brush);
 }
+// Draw antialiased panels in physical pixels, preserving the current clip region.
+unsafe fn smooth_panel(dc: HDC, x: i32, y: i32, a: i32, b: i32, r: i32, colors: [u32; 3]) -> bool {
+    use windows_sys::Win32::Graphics::GdiPlus as gp;
+    static INIT: OnceLock<usize> = OnceLock::new();
+    if *INIT.get_or_init(|| {
+        let mut token = 0;
+        let mut input: gp::GdiplusStartupInput = zeroed();
+        input.GdiplusVersion = 1;
+        input.SuppressExternalCodecs = 1;
+        gp::GdiplusStartup(&mut token, &input, null_mut());
+        token
+    }) == 0
+    {
+        return false;
+    }
+    let mut pts = [
+        POINT { x, y },
+        POINT { x: x + a, y: y + b },
+        POINT { x: x + r, y: y + r },
+    ];
+    LPtoDP(dc, pts.as_mut_ptr(), 3);
+    let saved = SaveDC(dc);
+    if saved == 0 {
+        return false;
+    }
+    SetMapMode(dc, MM_TEXT);
+    SetViewportOrgEx(dc, 0, 0, null_mut());
+    let (l, t, right, bottom) = (pts[0].x, pts[0].y, pts[1].x, pts[1].y);
+    let d = (pts[2].x - l).min(right - l).min(bottom - t).max(1);
+    let mut gfx = null_mut();
+    let mut path = null_mut();
+    let mut brush = null_mut();
+    let mut pen = null_mut();
+    let [top, base, edge] = colors.map(|v| v | 0xff000000);
+    let ok = (|| {
+        if gp::GdipCreateFromHDC(dc, &mut gfx) != 0 || gp::GdipCreatePath(0, &mut path) != 0 {
+            return false;
+        }
+        gp::GdipSetSmoothingMode(gfx, gp::SmoothingModeAntiAlias);
+        for (xx, yy, angle) in [
+            (l, t, 180.),
+            (right - d, t, 270.),
+            (right - d, bottom - d, 0.),
+            (l, bottom - d, 90.),
+        ] {
+            gp::GdipAddPathArcI(path, xx, yy, d, d, angle, 90.);
+        }
+        gp::GdipClosePathFigure(path);
+        gp::GdipCreateLineBrushI(
+            &gp::Point { X: l, Y: t },
+            &gp::Point { X: l, Y: bottom },
+            top,
+            base,
+            gp::WrapModeTileFlipY,
+            &mut brush,
+        ) == 0
+            && gp::GdipCreatePen1(
+                edge,
+                ((right - l) as f32 / a as f32 * 0.8).max(1.),
+                gp::UnitPixel,
+                &mut pen,
+            ) == 0
+            && gp::GdipFillPath(gfx, brush.cast(), path) == 0
+            && gp::GdipDrawPath(gfx, pen, path) == 0
+    })();
+    if !pen.is_null() {
+        gp::GdipDeletePen(pen);
+    }
+    if !brush.is_null() {
+        gp::GdipDeleteBrush(brush.cast());
+    }
+    if !path.is_null() {
+        gp::GdipDeletePath(path);
+    }
+    if !gfx.is_null() {
+        gp::GdipDeleteGraphics(gfx);
+    }
+    RestoreDC(dc, saved);
+    ok
+}
 pub unsafe fn glass(dc: HDC, x: i32, y: i32, a: i32, b: i32, r: i32, col: u32) {
     let (top, base, edge) = match col {
         PANEL => (0x233246, 0x131e2e, 0x3a4d61),
@@ -284,6 +364,9 @@ pub unsafe fn glass(dc: HDC, x: i32, y: i32, a: i32, b: i32, r: i32, col: u32) {
         MINT => (0x98ffde, 0x4adab7, 0xc5ffef),
         _ => (0x205051, 0x103035, 0x357570),
     };
+    if smooth_panel(dc, x, y, a, b, r, [top, base, edge]) {
+        return;
+    }
     let reg = CreateRoundRectRgn(x, y, x + a + 1, y + b + 1, r, r);
     let old = SaveDC(dc);
     clip_round(dc, reg);
@@ -494,6 +577,53 @@ pub unsafe fn queue_page(c: &Canvas, s: &State) {
     }
 }
 
+fn size_lines(m: &Meter, done: bool) -> (String, String) {
+    if m.src == 0 {
+        return ("Reading source size…".into(), String::new());
+    }
+    if m.bytes == 0 {
+        return (
+            format!("Original   {}", size(m.src)),
+            "Waiting for output…".into(),
+        );
+    }
+    let ratio = m.bytes as f64 * 100. / m.src as f64;
+    let actual = format!(
+        "{} of {}   •   {:.1}% of original",
+        size(m.bytes),
+        size(m.src),
+        ratio
+    );
+    let estimate = if done {
+        "Encoded size   •   checking quality".into()
+    } else if m.duration > 0. && m.time >= m.duration * 0.05 && m.time > 0. {
+        let predicted = m.bytes as f64 * (m.duration / m.time).max(1.);
+        format!(
+            "Est. final   {}   •   {:.1}% of original",
+            size(predicted as u64),
+            predicted * 100. / m.src as f64
+        )
+    } else {
+        "Estimating final size…".into()
+    };
+    (actual, estimate)
+}
+#[test]
+fn output_size_ratio() {
+    let mut m = Meter {
+        src: 1000,
+        bytes: 250,
+        time: 30.,
+        duration: 60.,
+        ..Default::default()
+    };
+    let (written, estimate) = size_lines(&m, false);
+    assert!(written.contains("25.0%") && estimate.contains("50.0%"));
+    m.bytes = 1100;
+    assert!(size_lines(&m, true).0.contains("110.0%"));
+    m.src = 0;
+    assert!(!size_lines(&m, false).0.contains('%'));
+}
 pub unsafe fn convert(c: &Canvas, s: &State) {
     let m = meter().lock().unwrap().clone();
     let job = s.active.map(|i| &s.d.jobs[i]);
@@ -575,15 +705,12 @@ pub unsafe fn convert(c: &Canvas, s: &State) {
                 3,
             )
         }
-        c.text(
-            632,
-            329,
-            370,
-            14,
-            DIM,
-            &format!("Frame {}    •    {} written", m.frame, size(m.bytes)),
-            false,
-        );
+        let (actual, estimate) = size_lines(&m, validating);
+        c.text(632, 318, 380, 15, FG, &actual, true);
+        c.text(632, 343, 380, 14, DIM, &estimate, false);
+        if m.frame > 0 {
+            c.text(852, 292, 153, 14, DIM, &format!("Frame {}", m.frame), false);
+        }
         for (i, title) in ["Analyze", "Encode", "Verify"].iter().enumerate() {
             let x = 256 + i as i32 * 254;
             c.rect(x, 379, 241, 7, LINE, 6);

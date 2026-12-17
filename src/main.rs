@@ -217,6 +217,8 @@ struct State {
     stage: String,
     hold: String,
     active: Option<usize>,
+    restart: bool,
+    committing: bool,
     error: String,
 }
 type Shared = Arc<Mutex<State>>;
@@ -802,6 +804,7 @@ fn attempt(j: &mut Job) -> R<()> {
     stage(format!("Encoding {}   /   {} kbps", j.codec, best.1));
     encode(p, &t.0, o, best.0, best.1, full, None)?;
     j.after = fs::metadata(&t.0)?.len();
+    live::meter().lock().unwrap().bytes = j.after;
     if o.limit > 0 && j.after > o.limit as u64 * 1_000_000 {
         return Err("File size cap exceeded".into());
     }
@@ -901,6 +904,14 @@ fn attempt(j: &mut Job) -> R<()> {
         .write(true)
         .open(&t.0)?
         .set_modified(fs::metadata(p)?.modified()?)?;
+    // Serialize the final commit boundary with changes from the preset menu.
+    {
+        let mut s = state().lock().unwrap();
+        if s.restart || STOP.load(SeqCst) || EXIT.load(SeqCst) {
+            return Err("Cancelled before commit".into());
+        }
+        s.committing = true;
+    }
     move_new(&t.0, &dest)?;
     j.output = dest.to_string_lossy().into();
     j.status = "Saved".into();
@@ -1115,6 +1126,8 @@ fn worker() {
             };
             STOP.store(false, SeqCst);
             s.active = Some(i);
+            s.committing = false;
+            s.restart = false;
             live::reset();
             s.d.jobs[i].status = "Running".into();
             save(&mut s);
@@ -1136,6 +1149,16 @@ fn worker() {
         j.time = now();
         let mut s = state().lock().unwrap();
         STOP.store(false, SeqCst);
+        if s.restart && !s.committing {
+            s.d.jobs[i].status = "Queued".into();
+            s.active = None;
+            s.restart = false;
+            s.stage.clear();
+            live::reset();
+            save(&mut s);
+            continue;
+        }
+        s.committing = false;
         if let Ok(k) = key(&j.output) {
             s.d.seen.push(k)
         }
@@ -1319,7 +1342,14 @@ mod lab;
 mod live;
 mod studio;
 mod update;
+use windows_sys::Win32::UI::HiDpi::{
+    AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 fn main() {
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
     update::startup();
     if std::env::args().any(|x| x == "--verify-release") {
         let _ = fs::write(
@@ -1824,7 +1854,7 @@ unsafe fn paint(h: HWND) {
         DIM,
         [
             "Lifetime conversion totals on this computer",
-            if live::SETTINGS{"Settings apply to new jobs. Apply a preset to waiting videos below."}else{"Live source preview and encoding progress. Verification follows encoding."},
+            if live::SETTINGS{"Presets update the batch. Other settings default to new jobs."}else{"Live source preview and encoding progress. Verification follows encoding."},
             "Scroll through upcoming videos. Select the running clip to see live progress.",
             "Rules use a snapshot of your conversion settings. Existing files are ignored.",
             "Select an entry for verification results and comparison scores.",
@@ -1929,7 +1959,7 @@ unsafe fn paint(h: HWND) {
             791,
             14,
             DIM,
-            "Apply to queue changes preset, rate, CRF and VMAF only. Current clip and watch rules stay unchanged.",
+            "Preset changes restart the active encode and update queued videos. Watch rules stay unchanged.",
             false,
         );
         c.button(238, 538, 143, "Add videos", true, 10);
@@ -2084,11 +2114,11 @@ unsafe fn paint(h: HWND) {
     } else {
         "Ready   /   Game protection active".into()
     };
-    c.text(254, 615, 541, 15, MINT, &label, true);
+    c.text(254, 615, 298, 15, MINT, &label, true);
     c.text(
         254,
         640,
-        535,
+        298,
         13,
         DIM,
         &s.active.map(|i| name(&d.jobs[i].path)).unwrap_or(format!(
@@ -2097,6 +2127,15 @@ unsafe fn paint(h: HWND) {
         )),
         false,
     );
+    c.button(
+        565,
+        623,
+        228,
+        &format!("Preset   {}", PROFILES[o.profile]),
+        false,
+        117,
+    );
+    c.text(770, 628, 22, 15, FG, "▾", true);
     c.button(
         805,
         623,
@@ -2263,6 +2302,111 @@ unsafe fn apply(h: HWND, cancel: bool) {
 fn showfile(p: &str) {
     let _ = Command::new("explorer.exe").arg(p).spawn();
 }
+fn set_profile(o: &mut Opt, index: usize) {
+    o.profile = index;
+    if index != 6 {
+        o.crf = 0;
+    }
+    if o.profile != 6 {
+        (o.rate, o.quality) = [
+            (7200, 93),
+            (8500, 94),
+            (11000, 95),
+            (10000, 95),
+            (4400, 88),
+            (16000, 98),
+            (7200, 93),
+            (14500, 97),
+            (10500, 96),
+            (4800, 91),
+            (5500, 95),
+            (9200, 95),
+        ][o.profile]
+    }
+}
+fn update_batch(s: &mut State, o: &Opt) -> bool {
+    apply_preset(&mut s.d.jobs, o);
+    if let Some(i) = s.active {
+        let j = &mut s.d.jobs[i];
+        if !s.committing
+            && j.status == "Running"
+            && j.action == "Convert"
+            && (j.opt.profile, j.opt.rate, j.opt.quality, j.opt.crf)
+                != (o.profile, o.rate, o.quality, o.crf)
+        {
+            j.status = "Queued".into();
+            apply_preset(std::slice::from_mut(j), o);
+            j.status = "Running".into();
+            s.restart = true;
+            return true;
+        }
+    }
+    false
+}
+#[test]
+fn restart_gate() {
+    let mut s = State::default();
+    s.d.jobs.push(Job {
+        status: "Running".into(),
+        action: "Convert".into(),
+        opt: Opt {
+            recycle: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    s.active = Some(0);
+    let mut o = Opt::default();
+    set_profile(&mut o, 4);
+    s.committing = true;
+    assert!(!update_batch(&mut s, &o));
+    s.committing = false;
+    assert!(update_batch(&mut s, &o));
+    assert!(s.restart && s.d.jobs[0].opt.recycle);
+    assert_eq!(s.d.jobs[0].opt.rate, 4400);
+    assert!(!update_batch(&mut s, &o));
+}
+unsafe fn choose_profile(h: HWND, footer: bool, current: usize) -> Option<usize> {
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return None;
+    }
+    AppendMenuW(
+        menu,
+        MF_DISABLED | MF_GRAYED,
+        0,
+        w("Queue + new jobs • restarts active encode").as_ptr(),
+    );
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    for (i, name) in PROFILES.iter().enumerate() {
+        AppendMenuW(
+            menu,
+            MF_STRING | if current == i { MF_CHECKED } else { 0 },
+            i + 1,
+            w(name).as_ptr(),
+        );
+    }
+    let v = View::window(h);
+    let (x, y) = if footer { (566, 618) } else { (238, 185) };
+    let mut p = POINT {
+        x: v.x + x * v.w / 1060,
+        y: v.y + y * v.h / 690,
+    };
+    ClientToScreen(h, &mut p);
+    let id = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_NONOTIFY | if footer { TPM_BOTTOMALIGN } else { 0 },
+        p.x,
+        p.y,
+        0,
+        h,
+        null(),
+    );
+    DestroyMenu(menu);
+    (1..=PROFILES.len() as i32)
+        .contains(&id)
+        .then(|| id as usize - 1)
+}
 fn needs_preset(j: &Job, o: &Opt) -> bool {
     j.status == "Queued"
         && j.action == "Convert"
@@ -2358,9 +2502,24 @@ unsafe fn click(h: HWND, id: i32) -> R<()> {
             s.d.list_view = live::LIST;
             save(&mut s);
         }
-        116 => {
+        116 | 117 | 20 => {
+            let selected = if id == 116 {
+                None
+            } else {
+                let Some(index) = choose_profile(h, id == 117, o.profile) else {
+                    return Ok(());
+                };
+                Some(index)
+            };
             let mut s = state().lock().unwrap();
-            apply_preset(&mut s.d.jobs, &o);
+            if let Some(index) = selected {
+                set_profile(&mut s.d.opt, index);
+            }
+            let new = s.d.opt.clone();
+            if update_batch(&mut s, &new) {
+                STOP.store(true, SeqCst);
+                s.stage = "Restarting with new preset…".into();
+            }
             save(&mut s);
             if !s.error.is_empty() {
                 return Err(s.error.clone().into());
@@ -2495,31 +2654,12 @@ unsafe fn click(h: HWND, id: i32) -> R<()> {
             }
             save(&mut s)
         }
-        20..=31 | 40..=43 => {
+        21..=31 | 40..=43 => {
             let mut s = state().lock().unwrap();
             let d = &mut s.d;
             let o = &mut d.opt;
             let mut n = None;
             match id {
-                20 => {
-                    o.profile = (o.profile + 1) % PROFILES.len();
-                    if o.profile != 6 {
-                        (o.rate, o.quality) = [
-                            (7200, 93),
-                            (8500, 94),
-                            (11000, 95),
-                            (10000, 95),
-                            (4400, 88),
-                            (16000, 98),
-                            (7200, 93),
-                            (14500, 97),
-                            (10500, 96),
-                            (4800, 91),
-                            (5500, 95),
-                            (9200, 95),
-                        ][o.profile]
-                    }
-                }
                 21 => o.codec = (o.codec + 1) % 4,
                 22 => n = Some(o.rate),
                 23 => n = Some(o.quality),
@@ -2552,7 +2692,9 @@ unsafe fn click(h: HWND, id: i32) -> R<()> {
             PAUSE.fetch_xor(true, SeqCst);
         }
         51 => {
-            if state().lock().unwrap().active.is_some() || studio::TASK.load(SeqCst) {
+            let mut s = state().lock().unwrap();
+            if s.active.is_some() || studio::TASK.load(SeqCst) {
+                s.restart = false;
                 STOP.store(true, SeqCst)
             }
         }
@@ -2667,7 +2809,23 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
     match m {
         WM_GETMINMAXINFO => {
             let info = &mut *(b as *mut MINMAXINFO);
-            info.ptMinTrackSize = POINT { x: 840, y: 575 };
+            let dpi = GetDpiForWindow(h).max(96) as i32;
+            info.ptMinTrackSize = POINT {
+                x: 840 * dpi / 96,
+                y: 575 * dpi / 96,
+            };
+        }
+        WM_DPICHANGED => {
+            let r = &*(b as *const RECT);
+            SetWindowPos(
+                h,
+                null_mut(),
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
         }
         WM_PAINT => paint(h),
         WM_ERASEBKGND => return 1,
@@ -2839,7 +2997,10 @@ unsafe fn ui() {
         right: 1060,
         bottom: 690,
     };
-    AdjustWindowRect(&mut r, style, 0);
+    let dpi = GetDpiForSystem();
+    r.right = r.right * dpi as i32 / 96;
+    r.bottom = r.bottom * dpi as i32 / 96;
+    AdjustWindowRectExForDpi(&mut r, style, 0, 0, dpi);
     let h = CreateWindowExW(
         0,
         class.as_ptr(),
