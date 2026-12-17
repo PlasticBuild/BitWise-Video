@@ -34,7 +34,7 @@ For example, 100 one-minute clips averaging 20 Mbps take up about **15 GB**. If 
 
 **See the difference.** Red tracks the cumulative original size and blue tracks the converted files. Hover to inspect any point. The gap measures file-size savings. Keeping originals or sending them to the Recycle Bin still uses disk space.
 
-![Overview showing original and converted gigabytes over 24 example conversions](docs/overview.png)
+![Overview showing original and converted gigabytes over 28 example conversions](docs/overview.png)
 
 **Find the clip again.** Library shows completed video exports with filenames, thumbnails and durations. Select one to play, pause, mute or seek. The library points to the output files without making another copy. Moving a file breaks its saved link.
 
@@ -55,6 +55,22 @@ For example, 100 one-minute clips averaging 20 Mbps take up about **15 GB**. If 
 
 
 ## Interface
+
+**Compact navigation** keeps the queue visible while you browse. Hover over the icons for 250 ms, click the F9 button or press F9. If your pointer slips outside, you have 100 ms to move back before the menu starts closing. Page changes use a short fade and upward motion. BitWise respects the Windows animation preference.
+
+| Compact queue | Expanded menu |
+| --- | --- |
+| ![Narrow queue with the icon rail and F9 button](docs/queue.png) | ![Temporary navigation over the same queue](docs/menu.png) |
+
+<details>
+<summary>See the folder browser and About screen</summary>
+
+![Library folders with counts, storage and codec breakdowns](docs/collection.png)
+
+![About with version, update controls and PlasticBuild support link](docs/about.png)
+
+</details>
+
 
 - **Convert → Live** shows a sampled source image, frame number, encoder throughput, media time, speed, estimated encoding time remaining, bytes written and progress. Analysis and verification are separate stages. A completed encode still has to pass verification before replacement.
 - **Job queue** displays actual video thumbnails loaded on demand. Select Grid for responsive columns or List for compact rows. Scroll using the mouse wheel, trackpad or scrollbar. Home, End, Page Up and Page Down also work. Select the running job for live details.

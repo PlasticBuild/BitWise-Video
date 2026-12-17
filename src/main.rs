@@ -1774,6 +1774,188 @@ const NAV: [usize; 11] = [0, 10, 1, 2, 3, 4, 6, 7, 8, 5, 9];
 fn narrow(px: i32, dpi: u32) -> bool {
     px as i64 * 96 < 1060 * dpi.max(96) as i64
 }
+const LEAVE_TIMER: usize = 4;
+const PAGE_TIMER: usize = 5;
+const LEAVE_GRACE: Duration = Duration::from_millis(100);
+const PAGE_DURATION: Duration = Duration::from_millis(190);
+
+#[derive(Default)]
+struct LeaveGrace(Option<Instant>);
+impl LeaveGrace {
+    fn leave(&mut self, now: Instant) -> bool {
+        if self.0.is_some() {
+            return false;
+        }
+        self.0 = Some(now);
+        true
+    }
+    fn due(&self, now: Instant) -> bool {
+        self.0.is_some_and(|t| now.duration_since(t) >= LEAVE_GRACE)
+    }
+    fn cancel(&mut self) -> bool {
+        self.0.take().is_some()
+    }
+}
+thread_local! {
+    static LEAVE:std::cell::RefCell<LeaveGrace>=Default::default();
+    static TRANSITION:std::cell::RefCell<Option<Transition>>=const{std::cell::RefCell::new(None)};
+}
+unsafe fn cancel_leave(h: HWND) {
+    if LEAVE.with(|t| t.borrow_mut().cancel()) {
+        KillTimer(h, LEAVE_TIMER);
+    }
+}
+unsafe fn leave_menu(h: HWND) {
+    cancel_hover(h);
+    if PEEK.load(SeqCst)
+        && LEAVE.with(|t| t.borrow_mut().leave(Instant::now()))
+        && SetTimer(h, LEAVE_TIMER, LEAVE_GRACE.as_millis() as u32, None) == 0
+    {
+        dismiss_menu(h);
+    }
+}
+#[test]
+fn grace_resets_only_on_return() {
+    let t = Instant::now();
+    let mut g = LeaveGrace::default();
+    assert!(g.leave(t));
+    assert!(!g.leave(t + Duration::from_millis(50)));
+    assert!(!g.due(t + Duration::from_millis(99)));
+    assert!(g.due(t + Duration::from_millis(100)));
+    assert!(g.cancel());
+    assert!(!g.due(t + LEAVE_GRACE));
+    assert!(g.leave(t + LEAVE_GRACE));
+    assert!(!g.due(t + Duration::from_millis(150)));
+}
+fn page_ease(elapsed: Duration) -> f64 {
+    let t = (elapsed.as_secs_f64() / PAGE_DURATION.as_secs_f64()).clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+#[test]
+fn page_transition_is_smooth() {
+    assert_eq!(page_ease(Duration::ZERO), 0.);
+    assert_eq!(page_ease(PAGE_DURATION / 2), 0.5);
+    assert_eq!(page_ease(PAGE_DURATION * 2), 1.);
+    for i in 1..=200 {
+        assert!(page_ease(Duration::from_millis(i)) >= page_ease(Duration::from_millis(i - 1)));
+    }
+}
+// Only the outgoing content area lives for the duration of the crossfade.
+struct Transition {
+    start: Instant,
+    dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    left: i32,
+    width: i32,
+    height: i32,
+}
+impl Drop for Transition {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            DeleteObject(self.bmp);
+            DeleteDC(self.dc);
+        }
+    }
+}
+unsafe fn stop_transition(h: HWND) {
+    KillTimer(h, PAGE_TIMER);
+    TRANSITION.with(|t| {
+        t.borrow_mut().take();
+    });
+}
+unsafe fn start_transition(h: HWND) {
+    stop_transition(h);
+    let mut enabled = 1i32;
+    SystemParametersInfoW(
+        SPI_GETCLIENTAREAANIMATION,
+        0,
+        (&mut enabled as *mut i32).cast(),
+        0,
+    );
+    if enabled == 0 || !EDIT.is_null() || library::PLAYING.load(SeqCst) {
+        return;
+    }
+    let mut rect = zeroed();
+    GetClientRect(h, &mut rect);
+    let v = View::window(h);
+    let left = if PEEK.load(SeqCst) { 205 } else { v.side } * v.w / 1060;
+    let (width, height) = (rect.right - left, rect.bottom - 87 * v.h / 690);
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    let src = GetDC(h);
+    if src.is_null() {
+        return;
+    }
+    let dc = CreateCompatibleDC(src);
+    let bmp = CreateCompatibleBitmap(src, width, height);
+    if dc.is_null() || bmp.is_null() {
+        ReleaseDC(h, src);
+        if !dc.is_null() {
+            DeleteDC(dc);
+        }
+        if !bmp.is_null() {
+            DeleteObject(bmp);
+        }
+        return;
+    }
+    let old = SelectObject(dc, bmp);
+    let copied = BitBlt(dc, 0, 0, width, height, src, left, 0, SRCCOPY);
+    ReleaseDC(h, src);
+    let frame = Transition {
+        start: Instant::now(),
+        dc,
+        bmp,
+        old,
+        left,
+        width,
+        height,
+    };
+    if copied != 0 && SetTimer(h, PAGE_TIMER, 15, None) != 0 {
+        TRANSITION.with(|t| *t.borrow_mut() = Some(frame));
+    }
+}
+unsafe fn blend_page(mem: HDC, v: View) {
+    TRANSITION.with(|slot| {
+        let current = slot.borrow();
+        let Some(frame) = current.as_ref() else {
+            return;
+        };
+        let amount = page_ease(frame.start.elapsed());
+        if amount >= 1. {
+            return;
+        }
+        let saved = SaveDC(mem);
+        SetMapMode(mem, MM_TEXT);
+        SetViewportOrgEx(mem, 0, 0, null_mut());
+        let (x, w, h) = (frame.left, frame.width, frame.height);
+        let rise = ((1. - amount) * 12. * v.h as f64 / 690.).round() as i32;
+        if rise > 0 {
+            BitBlt(mem, x, rise, w, h - rise, mem, x, 0, SRCCOPY);
+        }
+        GdiAlphaBlend(
+            mem,
+            x,
+            0,
+            w,
+            h,
+            frame.dc,
+            0,
+            0,
+            w,
+            h,
+            BLENDFUNCTION {
+                BlendOp: 0,
+                BlendFlags: 0,
+                SourceConstantAlpha: ((1. - amount) * 255.).round() as u8,
+                AlphaFormat: 0,
+            },
+        );
+        RestoreDC(mem, saved);
+    });
+}
 const SLIDE_TIMER: usize = 3;
 #[derive(Clone, Copy)]
 struct Slide {
@@ -1847,6 +2029,7 @@ unsafe fn cancel_hover(h: HWND) {
     }
 }
 unsafe fn dismiss_menu(h: HWND) {
+    cancel_leave(h);
     cancel_hover(h);
     if PEEK.load(SeqCst) {
         animate_menu(h, false);
@@ -2281,6 +2464,7 @@ unsafe fn paint(h: HWND) {
         c.button(360, 551, 94, "Next", false, 61);
         c.text(483, 558, 410, 14, DIM, &format!("{len} entries"), false);
     }
+    blend_page(mem, v);
     let inset = 205 - v.left - v.side;
     let (dx, dy) = (dx + inset, dy - v.top);
     c.rect(238 - inset, 609 + dy, 787 + dx + inset, 66, PANEL, 19);
@@ -3309,6 +3493,36 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
         }
         WM_PAINT => paint(h),
         WM_ERASEBKGND => return 1,
+        WM_TIMER if a == PAGE_TIMER => {
+            if TRANSITION.with(|t| {
+                t.borrow()
+                    .as_ref()
+                    .is_none_or(|f| f.start.elapsed() >= PAGE_DURATION)
+            }) {
+                stop_transition(h);
+            }
+            InvalidateRect(h, null(), 0);
+        }
+        WM_TIMER if a == LEAVE_TIMER => {
+            if LEAVE.with(|t| t.borrow().due(Instant::now())) {
+                let mut pt: POINT = zeroed();
+                GetCursorPos(&mut pt);
+                let here = WindowFromPoint(pt) == h;
+                ScreenToClient(h, &mut pt);
+                let v = View::window(h);
+                let (x, y) = v.local(pt.x, pt.y);
+                if here
+                    && x >= v.left
+                    && x < v.left + 205
+                    && y >= v.top
+                    && y < v.top + v.full_height
+                {
+                    cancel_leave(h);
+                } else {
+                    dismiss_menu(h);
+                }
+            }
+        }
         WM_TIMER if a == SLIDE_TIMER => {
             if SLIDE.with(|s| {
                 s.get()
@@ -3421,14 +3635,21 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
                 studio::split(x)
             }
             if let Some(i) = id {
+                let before = (PAGE, live::SETTINGS, library::PLAYING.load(SeqCst));
                 if let Err(e) = click(h, i) {
                     msg(h, &e.to_string(), false);
+                } else if !before.2
+                    && (before.0 != PAGE
+                        || before.1 != live::SETTINGS
+                        || matches!(i, 141 | 2_000_000..))
+                {
+                    start_transition(h);
                 }
                 InvalidateRect(h, null(), 0);
             }
         }
         0x02a3 => {
-            dismiss_menu(h);
+            leave_menu(h);
             live::HOVER = -1;
             InvalidateRect(h, null(), 0);
         }
@@ -3443,7 +3664,9 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
                 || y < v.top
                 || y >= v.top + v.full_height
             {
-                dismiss_menu(h);
+                leave_menu(h);
+            } else if open {
+                cancel_leave(h);
             } else if !open
                 && a & 1 == 0
                 && !live::DRAG
@@ -3484,6 +3707,8 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
         }
         WM_SIZE if a == SIZE_MINIMIZED as usize => {
             cancel_hover(h);
+            cancel_leave(h);
+            stop_transition(h);
             stop_slide(h);
             PEEK.store(false, SeqCst);
             library::close();
@@ -3491,6 +3716,8 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
         }
         WM_SIZE => {
             cancel_hover(h);
+            cancel_leave(h);
+            stop_transition(h);
             stop_slide(h);
             PEEK.store(false, SeqCst);
             library::resize(h);
@@ -3519,6 +3746,8 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
             }
         }
         WM_DESTROY => {
+            stop_transition(h);
+            cancel_leave(h);
             library::close();
             tray(h, NIM_DELETE);
             PostQuitMessage(0);
