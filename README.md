@@ -1,22 +1,46 @@
 # BitWise Video
 
-**Compress game clips and camera footage on Windows while your PC is idle.** BitWise Video is a lightweight Rust desktop app by [PlasticBuild](https://github.com/PlasticBuild). It compares AV1 and H.265 on samples of your footage, checks the finished MP4, and shows how much smaller your collection gets. Your videos stay on your PC.
+**Compress videos, convert whole folders, and organize your exports on Windows.** BitWise Video compares AV1 and H.265 on samples of your footage, estimates the space you could save, and checks each finished MP4. All video processing runs locally.
 
-[**Download BitWiseVideo.exe for Windows x64**](https://github.com/PlasticBuild/BitWise-Video/releases/latest/download/BitWiseVideo.exe) · [Setup](#setup) · [SteelSeries Moments walkthrough](#steelseries-moments-walkthrough) · [Donate on Ko-fi](https://ko-fi.com/plasticbuild)
+[**Download BitWiseVideo.exe for Windows x64**](https://github.com/PlasticBuild/BitWise-Video/releases/latest/download/BitWiseVideo.exe) · [Setup](#setup) · [First conversion](#first-conversion) · [Encoder benchmark](#choosing-an-encoder-on-your-pc) · [Donate on Ko-fi](https://ko-fi.com/plasticbuild)
 
-**[0.4.1](https://github.com/PlasticBuild/BitWise-Video/releases/tag/v0.4.1) · One download**
+One download for Windows 10 and 11. The installer reuses compatible FFmpeg and VLC tools and downloads only what’s missing. Built in Rust by [PlasticBuild](https://github.com/PlasticBuild).
 
-Run **BitWiseVideo.exe** to install the app. Setup reuses compatible tools already on your PC and downloads only what’s missing.  See how long the current clip and the full queue should take. Compare a steady final size range with bytes written so far. [Test your PC’s encoders](#choosing-an-encoder-on-your-pc) or [set a RAM target](#memory-and-time-estimates).
+![BitWise Video tracking storage savings across a local video collection](docs/overview.png)
 
-![Live conversion with clip and queue time estimates, predicted size range and verification stages](docs/convert.png)
+## What do you want to compress?
 
-*These screenshots show the Windows app with illustrated demo clips and sample numbers. Savings depend on your recordings and settings.*
+| Your collection | Starting preset | Check before converting the whole folder |
+| --- | --- | --- |
+| Phone videos and family recordings | Balanced | Faces, low-light scenes, orientation and sound |
+| Camera, drone and GoPro footage | Camera or High quality | Foliage, water and movement. Keep masters for editing |
+| Software demos, lectures and tutorials | Screen capture | Small text, diagrams and cursor movement |
+| Livestreams and long recordings | Livestream | Speech clarity and audio sync after seeking |
+| Gameplay from OBS, ShadowPlay or SteelSeries Moments | Gameplay or Competitive FPS | Fast camera turns, fine details and separate voice tracks |
+| A mixed archive of older MP4 files | Storage saver | Try several representative files. Already compact videos may have little to gain |
 
-## SteelSeries Moments walkthrough
+## From one file to a whole library
+
+**Try one video first.** Choose **Analyze only** to compare quality and estimated output size. Export a copy with **Keep original**, then check the result in Compare and play it on your usual device. Re-encoding is lossy, and editing metadata may not survive.
+
+![Live conversion showing a preview, estimated size range, and time left for the clip and queue](docs/convert.png)
+
+**Convert a backlog or watch for new files.** Use **Add folder** for existing videos. Give each watched folder its own preset for new arrivals. For example, keep fine text sharp in a tutorial folder and prioritize space in a folder of casual recordings. BitWise can pause for games, demanding apps, high CPU or GPU use, and battery power.
+
+![Watched folders with independent presets for travel, tutorials, streams and game recordings](docs/folders.png)
+
+**Track your savings.** The Overview graph compares the original files in red with the converted files in blue. For example, 100 minutes of video at an overall bitrate of 20 Mbps takes about 15 GB. At 8 Mbps, that same footage takes about 6 GB. The 9 GB difference becomes free space only after the original copies are removed.
+
+**Find the clip again.** Library shows completed video exports with filenames, thumbnails and durations. Hover over a video in Library or Job queue for a muted three-second loop in its thumbnail. Move left or right across the thumbnail to scrub through the clip. Previews stop when you move away and respect processing pauses. Select a Library video to play, pause, mute or seek. The library points to the output files without making another copy. Moving a file breaks its saved link.
+
+![Library grid with illustrated video thumbnails, names, lengths and file sizes](docs/library.png)
+
+*The screenshots use illustrated demo footage and sample numbers. Actual savings depend on your source files and settings.*
+
+<details>
+<summary>Example workflow for SteelSeries Moments gameplay clips</summary>
 
 A recording that looks great during a match can be expensive to keep forever. If your Moments clips are high-bitrate H.264 files, a second encode with AV1 or H.265 may use considerably less space. The MP4 extension alone doesn't tell you the codec or whether conversion is worthwhile. Already compact recordings may be best left alone.
-
-For example, 100 one-minute clips averaging 20 Mbps take up about **15 GB**. If your test exports average 8 Mbps including audio, the same hour and 40 minutes would take about **6 GB**. That's **9 GB smaller**. These numbers are an example based on bitrate.
 
 1. **Pick a difficult clip.** Try a Call of Duty firefight with a fast camera turn, smoke, small HUD text and team chat.
 2. **Test both codecs.** In **Convert → Settings**, choose Gameplay or Competitive FPS, Smart video, Copy audio and Keep original. Run **Analyze only** and check the sample scores in History.
@@ -24,25 +48,7 @@ For example, 100 one-minute clips averaging 20 Mbps take up about **15 GB**. If 
 4. **Process your backlog.** Use **Add folder** for existing recordings. Keep originals until you've verified the results and backed up the footage you care about.
 5. **Automate new highlights.** Add the folder in **Watch folders** and choose its preset. The rule skips existing files. Protection can pause work when a game is running, when CPU or GPU load rises, or while on battery.
 
-![Watch folders assigning different presets to SteelSeries Moments, stream highlights, travel and tutorial folders](docs/folders.png)
-
-## What else can I use it for?
-
-| Collection | Starting preset | What to check |
-| --- | --- | --- |
-| Competitive matches | Competitive FPS | Fast pans, scoreboards and thin crosshairs |
-| Long stream highlights | Livestream | Speech clarity and audio sync after seeking |
-| GoPro and travel footage | Camera or High quality | Water, foliage and motion. Keep the master for editing |
-| Screen recordings | Screen capture | Small fonts, code and cursor movement |
-| A large backlog of casual clips | Storage saver | Compare a representative sample before applying it across the queue |
-
-**See the difference.** Red tracks the cumulative original size and blue tracks the converted files. Hover to inspect any point. The gap measures file-size savings. Keeping originals or sending them to the Recycle Bin still uses disk space.
-
-![Overview showing original and converted gigabytes over 28 example conversions](docs/overview.png)
-
-**Find the clip again.** Library shows completed video exports with filenames, thumbnails and durations. Hover over a video in Library or Job queue for a muted three-second loop in its thumbnail. Move left or right across the thumbnail to scrub through the clip. Previews stop when you move away and respect processing pauses. Select a Library video to play, pause, mute or seek. The library points to the output files without making another copy. Moving a file breaks its saved link.
-
-![Library grid with illustrated video thumbnails, names, lengths and file sizes](docs/library.png)
+</details>
 
 ## Setup
 
@@ -109,7 +115,7 @@ The updater authenticates the version and executable with the embedded RSA-3072 
 
 ## First conversion
 
-1. In **Convert → Settings**, open the preset dropdown. Choose Gameplay or Competitive FPS for Call of Duty. Leave Smart and Copy audio selected. Start with Keep original.
+1. Open **Convert → Settings** and pick a preset for your footage. Start with **Balanced**, **Smart** video, **Copy** audio and **Keep original** if you are unsure.
 2. **Analyze only** compares software AV1 and H.265 on samples. Click the History entry for per-codec scores. No permanent video is created. **Studio → Dry run** queues a folder analysis. **Storage report** aggregates the latest passing estimates per file version across the library.
 3. Choose **Add videos** or **Add folder**. Jobs begin automatically when the system is available. Click rows in Job queue to cancel waiting jobs. Pause suspends the active encoder. Skip stops the job.
 4. See History for the result. Exports use .bitwise.AV1.mp4, .bitwise.H265.mp4, a hardware-specific MP4 suffix or .bitwise.Audio.mp4. An existing export is never overwritten.
