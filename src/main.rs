@@ -1631,6 +1631,7 @@ mod installer;
 mod lab;
 mod library;
 mod live;
+mod playback;
 mod studio;
 mod update;
 use windows_sys::Win32::UI::HiDpi::{
@@ -2521,7 +2522,7 @@ unsafe fn paint(h: HWND) {
             "Changes apply to waiting conversions and new clips from this folder.",
             "Select an entry for verification results and comparison scores.",
             "Automatic pauses apply to manual and watched jobs.","Performance, recovery and library tools. Click a tile to change its setting or run a tool.","Original on the left, export on the right. Drag the divider to inspect the same frame.","Advanced controls apply to new jobs. Enter zero to disable a numeric override.","Version, software updates and Windows integration.",
-            if library::PLAYING.load(SeqCst){"Click the timeline to seek."}else{"Browse by folder, play a clip or convert videos with a different codec."},
+            if library::PLAYING.load(SeqCst){"Embedded VLC    •    Space to pause    •    M to mute    •    Esc to close"}else{"Open or drop a local video to play it here with VLC."},
         ][PAGE as usize],
         false,
     );
@@ -2531,6 +2532,9 @@ unsafe fn paint(h: HWND) {
         }
         c.button(790 + dx, 24, 99, "Live", !live::SETTINGS, 113);
         c.button(899 + dx, 24, 127, "Settings", live::SETTINGS, 115);
+    }
+    if PAGE == 10 && !library::PLAYING.load(SeqCst) {
+        c.button(850 + dx, 24, 174, "Open video", true, 152);
     }
     if PAGE == 10 && library::PLAYING.load(SeqCst) {
         library::draw(&c, v)
@@ -2839,11 +2843,11 @@ unsafe fn paint(h: HWND) {
                 c.button(921, y + 8, 94, "Remove", false, 20000 + i as i32)
             } else {
                 let (k, j) = list[i];
-                c.text(252, y + 2, 548, 15, FG, &name(&j.path), true);
+                c.text(252, y + 2, 484, 15, FG, &name(&j.path), true);
                 c.text(
                     252,
                     y + 25,
-                    580,
+                    484,
                     13,
                     DIM,
                     &format!(
@@ -2864,7 +2868,10 @@ unsafe fn paint(h: HWND) {
                     false,
                 );
                 c.text(850, y + 14, 155, 15, MINT, &j.status, true);
-                hit(238, y, 787, 56, 30000 + k as i32)
+                hit(238, y, 787, 56, 30000 + k as i32);
+                if history && library::included(j) {
+                    c.button(747, y + 9, 88, "Play", false, 1_000_000 + k as i32);
+                }
             }
         }
         c.button(238, 551, 110, "Previous", false, 60);
@@ -4218,6 +4225,7 @@ unsafe fn click(h: HWND, id: i32) -> R<()> {
         }
         112 => live::TOP = 0,
         113 | 115 => {
+            library::close();
             live::SETTINGS = id == 115;
             PAGE = 1;
             SetTimer(h, 1, 500, None);
@@ -4248,6 +4256,14 @@ unsafe fn click(h: HWND, id: i32) -> R<()> {
         }
         141 => library::select(None),
         142 => library::recompress(h)?,
+        152 => {
+            let paths = pick(h, false)?;
+            match paths.as_slice() {
+                [] => {}
+                [p] => playback::play(h, p)?,
+                _ => return Err("Select one video for playback.".into()),
+            }
+        }
         151 => batch_codec_menu(h),
         7_000_000.. => clip_menu(h, (id - 7_000_000) as usize, false),
         6_000_000..=6_999_999 => clip_menu(h, (id - 6_000_000) as usize, true),
@@ -4264,8 +4280,7 @@ unsafe fn click(h: HWND, id: i32) -> R<()> {
                         .ok_or("Video unavailable")?;
                 j.output.clone()
             };
-            library::open(h, &path, false)?;
-            SetTimer(h, 1, 300, None);
+            playback::play(h, &path)?;
         }
         0..=9 | 118 => {
             library::close();
@@ -4689,6 +4704,15 @@ unsafe fn style_caption(h: HWND) {
 
 unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
     match m {
+        WM_DROPFILES => {
+            playback::dropped(h, a as HDROP);
+            return 0;
+        }
+        WM_COPYDATA => return playback::receive(h, b),
+        playback::SHOW_FILE => {
+            playback::pending(h);
+            return 0;
+        }
         WM_SETTINGCHANGE => {
             UI_FACE.with(|f| *f.borrow_mut() = None);
             position_editor(h);
@@ -4825,6 +4849,20 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
                 }
             }
         }
+        WM_KEYDOWN if library::PLAYING.load(SeqCst) && matches!(a, 27 | 32 | 77) => {
+            if b & (1 << 30) == 0 {
+                let _ = click(
+                    h,
+                    match a {
+                        27 => 130,
+                        32 => 131,
+                        _ => 132,
+                    },
+                );
+                InvalidateRect(h, null(), 0);
+            }
+            return 0;
+        }
         WM_KEYDOWN if PAGE == 2 || (PAGE == 10 && !library::PLAYING.load(SeqCst)) => {
             let inc = match a {
                 36 => -live::MAX,
@@ -4879,6 +4917,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
                 if let Err(e) = click(h, i) {
                     msg(h, &e.to_string(), false);
                 } else if !before.2
+                    && !library::PLAYING.load(SeqCst)
                     && (before.0 != PAGE
                         || before.1 != live::SETTINGS
                         || matches!(i, 141 | 2_000_000..=2_999_999))
@@ -5048,10 +5087,14 @@ unsafe fn ui() {
             "BitWiseVideo01"
         },
     );
+    let video_arg = playback::argument();
     let other = FindWindowW(class.as_ptr(), null());
     if !other.is_null() {
         ShowWindow(other, SW_RESTORE);
         SetForegroundWindow(other);
+        if let Some(path) = video_arg {
+            playback::forward(other, &path)
+        }
         return;
     }
     let inst = GetModuleHandleW(null());
@@ -5114,6 +5157,10 @@ unsafe fn ui() {
     update::schedule();
     if !std::env::args().any(|x| x == "--tray" || x == "--updated") {
         ShowWindow(h, SW_SHOW);
+    }
+    DragAcceptFiles(h, 1);
+    if let Some(path) = video_arg {
+        playback::show(h, &path)
     }
     thread::spawn(|| monitor());
     let upgrade = {

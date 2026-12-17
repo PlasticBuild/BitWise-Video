@@ -315,6 +315,7 @@ fn playback_smoke() {
             let b = p.borrow();
             let a = b.as_ref().unwrap();
             let (mut width, mut height) = (0, 0);
+            assert_eq!(GetParent(a.child), h);
             let time = (a.api.media_player_get_time)(a.mp);
             (a.api.video_get_size)(a.mp, 0, &mut width, &mut height);
             println!("Decoded {width} x {height} at {time}ms");
@@ -418,7 +419,7 @@ pub unsafe fn folders(c: &Canvas, d: &Data, v: View) -> bool {
             720,
             17,
             DIM,
-            "Your folders will appear after the first verified video conversion.",
+            "Open a video above or drop one here. Converted videos appear here by folder.",
             false,
         );
     }
