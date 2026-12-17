@@ -2607,7 +2607,7 @@ unsafe fn paint(h: HWND) {
                 sy + sh - 110,
                 163,
                 12,
-                DIM,
+                live::blend(DIM, MINT, live::amount(145)),
                 "LOCAL PROCESSING",
                 true,
             );
@@ -2616,10 +2616,11 @@ unsafe fn paint(h: HWND) {
                 sy + sh - 87,
                 165,
                 14,
-                FG,
+                live::blend(FG, MINT, live::amount(145)),
                 &format!("{} waiting", pending),
                 false,
             );
+            hit(sx + 12, sy + sh - 113, 178, 50, 145);
         }
         let footer = sx + if rail { 60 + shift } else { 20 };
         c.text(
@@ -2631,7 +2632,16 @@ unsafe fn paint(h: HWND) {
             concat!("BitWise Video   /   ", env!("CARGO_PKG_VERSION")),
             false,
         );
-        c.text(footer, sy + sh - 37, 170, 12, MINT, "by PlasticBuild", true);
+        c.text(
+            footer,
+            sy + sh - 37,
+            170,
+            12,
+            live::blend(MINT, FG, live::amount(144)),
+            "by PlasticBuild",
+            true,
+        );
+        hit(footer, sy + sh - 40, 108, 28, 144);
     }
     if small {
         for i in 0..3 {
@@ -3164,6 +3174,11 @@ unsafe fn click(h: HWND, id: i32) -> R<()> {
             }
         }
         143 => click(h, 9)?,
+        144 => showfile("https://github.com/PlasticBuild"),
+        145 => {
+            let running = state().lock().unwrap().active.is_some();
+            click(h, if running { 1 } else { 2 })?;
+        }
         130..=132 => {
             library::control(id, 0);
             if id == 130 {
@@ -3719,6 +3734,10 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
             }) {
                 SetCursor(LoadCursorW(null_mut(), IDC_HAND));
             }
+        }
+        WM_SHOWWINDOW if a == 0 => {
+            live::clear_hover(h);
+            return DefWindowProcW(h, m, a, b);
         }
         WM_SIZE if a == SIZE_MINIMIZED as usize => {
             cancel_hover(h);

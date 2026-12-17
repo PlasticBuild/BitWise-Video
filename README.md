@@ -36,7 +36,7 @@ For example, 100 one-minute clips averaging 20 Mbps take up about **15 GB**. If 
 
 ![Overview showing original and converted gigabytes over 28 example conversions](docs/overview.png)
 
-**Find the clip again.** Library shows completed video exports with filenames, thumbnails and durations. Select one to play, pause, mute or seek. The library points to the output files without making another copy. Moving a file breaks its saved link.
+**Find the clip again.** Library shows completed video exports with filenames, thumbnails and durations. Hover over a video in Library or Job queue for a muted three-second loop in its thumbnail. Previews stop when you move away and respect processing pauses. Select a Library video to play, pause, mute or seek. The library points to the output files without making another copy. Moving a file breaks its saved link.
 
 ![Library grid with illustrated video thumbnails, names, lengths and file sizes](docs/library.png)
 
@@ -73,7 +73,7 @@ For example, 100 one-minute clips averaging 20 Mbps take up about **15 GB**. If 
 
 
 - **Convert → Live** shows a sampled source image, frame number, encoder throughput, media time, speed, estimated encoding time remaining, bytes written and progress. Analysis and verification are separate stages. A completed encode still has to pass verification before replacement.
-- **Job queue** displays actual video thumbnails loaded on demand. Select Grid for responsive columns or List for compact rows. Scroll using the mouse wheel, trackpad or scrollbar. Home, End, Page Up and Page Down also work. Select the running job for live details.
+- **Job queue** displays actual video thumbnails loaded on demand. Select Grid for responsive columns or List for compact rows. Scroll using the mouse wheel, trackpad or scrollbar. Home, End, Page Up and Page Down also work. Select the running job for live details. In the full sidebar, select **Local processing** to open the running conversion or the queue when idle. Select **by PlasticBuild** to visit the author’s GitHub profile.
 - **Overview** shows cumulative source and output sizes. It includes successful exports, even when copies are kept. Hover over the chart to compare the same number of videos.
 - **About** opens the latest release, source and Windows Startup Apps. Enable login launch with Install.ps1 -EnableStartup or add a shortcut with the --tray argument to shell:startup. Use Windows Settings → Apps → Startup to disable it.
 

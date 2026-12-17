@@ -86,18 +86,147 @@ fn cache() -> &'static Mutex<Cache> {
 pub fn clear_requests() {
     cache().lock().unwrap().wanted.clear()
 }
+fn thumbnail_source(j: &Job) -> &str {
+    if library::included(j) {
+        &j.output
+    } else {
+        &j.path
+    }
+}
+#[test]
+#[ignore = "requires FFmpeg, run in isolation"]
+fn preview_decode_smoke() {
+    STATE.set(Default::default()).ok().unwrap();
+    let file = std::env::temp_dir().join(format!("bw-motion-{}-{}.mkv", std::process::id(), now()));
+    assert!(Command::new(exe(0))
+        .args([
+            "-v",
+            "error",
+            "-n",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=24:duration=4",
+            "-c:v",
+            "ffv1",
+            "-threads",
+            "1"
+        ])
+        .arg(&file)
+        .status()
+        .unwrap()
+        .success());
+    *PREVIEW.lock().unwrap() = Some(Preview {
+        path: file.to_string_lossy().into_owned(),
+        since: Instant::now(),
+        requested: false,
+        frames: vec![],
+    });
+    assert!(preview_request().is_none());
+    let worker = thread::spawn(fetch);
+    for _ in 0..80 {
+        thread::sleep(Duration::from_millis(100));
+        if !PREVIEW.lock().unwrap().as_ref().unwrap().frames.is_empty() {
+            break;
+        }
+    }
+    EXIT.store(true, SeqCst);
+    worker.join().unwrap();
+    std::fs::remove_file(file).unwrap();
+    let p = PREVIEW.lock().unwrap().take().unwrap();
+    assert_eq!(p.frames.len(), 24 * FRAME_BYTES);
+    assert_ne!(p.frame(Duration::ZERO), p.frame(Duration::from_secs(1)));
+}
+const FRAME_BYTES: usize = 256 * 144 * 3;
+const PREVIEW_TIMER: usize = 7;
+struct Preview {
+    path: String,
+    since: Instant,
+    requested: bool,
+    frames: Vec<u8>,
+}
+impl Preview {
+    fn frame(&self, elapsed: Duration) -> Option<&[u8]> {
+        let n = self.frames.len() / FRAME_BYTES;
+        if n == 0 {
+            return None;
+        }
+        let offset = ((elapsed.as_millis() / 125) as usize % n) * FRAME_BYTES;
+        Some(&self.frames[offset..offset + FRAME_BYTES])
+    }
+}
+static PREVIEW: Mutex<Option<Preview>> = Mutex::new(None);
+unsafe fn target_preview(h: HWND, id: i32) {
+    let index = match (PAGE, id) {
+        (2, 113) => state().lock().unwrap().active.map_or(-1, |i| i as i32),
+        (2, 30000..=999999) => id - 30000,
+        (10, 1000000..=1999999) => id - 1000000,
+        _ => -1,
+    };
+    let path = if index >= 0 && !DRAG && !blocked() {
+        let s = state().lock().unwrap();
+        s.d.jobs
+            .get(index as usize)
+            .map(|j| thumbnail_source(j).to_owned())
+    } else {
+        None
+    };
+    let mut slot = PREVIEW.lock().unwrap();
+    if slot.as_ref().map(|p| &p.path) == path.as_ref() {
+        return;
+    }
+    KillTimer(h, PREVIEW_TIMER);
+    *slot = path.map(|path| {
+        SetTimer(h, PREVIEW_TIMER, 125, None);
+        Preview {
+            path,
+            since: Instant::now(),
+            requested: false,
+            frames: vec![],
+        }
+    });
+    InvalidateRect(h, null(), 0);
+}
+fn preview_request() -> Option<(String, Instant)> {
+    let mut slot = PREVIEW.lock().unwrap();
+    let p = slot.as_mut()?;
+    if p.requested || p.since.elapsed() < Duration::from_millis(270) {
+        return None;
+    }
+    p.requested = true;
+    Some((p.path.clone(), p.since))
+}
+#[test]
+fn preview_loops_complete_frames() {
+    let mut p = Preview {
+        path: String::new(),
+        since: Instant::now(),
+        requested: true,
+        frames: vec![0; FRAME_BYTES - 1],
+    };
+    assert!(p.frame(Duration::ZERO).is_none());
+    p.frames.resize(FRAME_BYTES * 2 + 1, 1);
+    for (ms, value) in [(0, 0), (124, 0), (125, 1), (250, 0)] {
+        assert_eq!(p.frame(Duration::from_millis(ms)).unwrap()[0], value);
+    }
+}
 pub fn fetch() {
     while !EXIT.load(SeqCst) {
         thread::sleep(Duration::from_millis(130));
         if blocked() {
             continue;
         }
-        let item = {
+        let preview = preview_request();
+        let item = if let Some((path, _)) = &preview {
+            Some((String::new(), path.clone(), 0))
+        } else {
             let mut t = cache().lock().unwrap();
             t.wanted.pop()
         };
         let Some((k, p, sec)) = item else { continue };
-        let pos = if sec == 0 {
+        let pos = if preview.is_some() {
+            "0".to_owned()
+        } else if sec == 0 {
             "0.2".to_owned()
         } else {
             sec.to_string()
@@ -122,10 +251,8 @@ pub fn fetch() {
                 &p,
                 "-an",
                 "-sn",
-                "-frames:v",
-                "1",
-                "-vf",
-                if large {
+                "-frames:v",if preview.is_some(){"24"}else{"1"},"-vf",
+if preview.is_some(){"fps=8,scale=256:144:force_original_aspect_ratio=increase,crop=256:144,format=bgr24"}else if large {
                     "scale=960:540:force_original_aspect_ratio=increase,crop=960:540,format=bgr24"
                 } else {
                     "scale=384:216:force_original_aspect_ratio=increase,crop=384:216,format=bgr24"
@@ -139,9 +266,14 @@ pub fn fetch() {
         let mut pixels = vec![];
         if let Ok(mut child) = cmd.spawn() {
             let pipe = child.stdout.take().unwrap();
+            let limit = if preview.is_some() {
+                24 * FRAME_BYTES + 1
+            } else {
+                960 * 540 * 3 + 1
+            };
             let read = thread::spawn(move || {
                 let mut v = vec![];
-                let _ = pipe.take(960 * 540 * 3 + 1).read_to_end(&mut v);
+                let _ = pipe.take(limit as u64).read_to_end(&mut v);
                 v
             });
             let start = Instant::now();
@@ -149,7 +281,10 @@ pub fn fetch() {
                 if child.try_wait().ok().flatten().is_some() {
                     break;
                 }
-                if blocked() || EXIT.load(SeqCst) || start.elapsed().as_secs() > 6 {
+                let stale = preview.as_ref().is_some_and(|(_, token)| {
+                    PREVIEW.lock().unwrap().as_ref().map(|p| p.since) != Some(*token)
+                });
+                if stale || blocked() || EXIT.load(SeqCst) || start.elapsed().as_secs() > 6 {
                     let _ = child.kill();
                     let _ = child.wait();
                     break;
@@ -159,6 +294,18 @@ pub fn fetch() {
             pixels = read.join().unwrap_or_default();
         }
         if blocked() {
+            continue;
+        }
+        if let Some((_, token)) = preview {
+            if let Some(p) = PREVIEW
+                .lock()
+                .unwrap()
+                .as_mut()
+                .filter(|p| p.since == token)
+            {
+                p.frames = pixels;
+                p.since = Instant::now();
+            }
             continue;
         }
         let mut t = cache().lock().unwrap();
@@ -180,16 +327,23 @@ pub unsafe fn picture(c: &Canvas, j: &Job, x: i32, y: i32, width: i32, height: i
     let mut t = cache().lock().unwrap();
     let exact = t.images.iter().position(|(k, _)| k == &key);
     if exact.is_none() && !t.wanted.iter().any(|v| v.0 == key) {
-        t.wanted.insert(0, (key, j.path.clone(), sec))
+        t.wanted
+            .insert(0, (key, thumbnail_source(j).to_owned(), sec))
     }
     let cached = exact.or_else(|| {
         t.images
             .iter()
             .position(|(k, v)| k.starts_with(&j.key) && !v.is_empty())
     });
-    if let Some(i) = cached {
-        let pixels = &t.images[i].1;
-        let (iw, ih) = if pixels.len() == 960 * 540 * 3 {
+    let slot = PREVIEW.lock().unwrap();
+    let frame = slot
+        .as_ref()
+        .filter(|p| matches!(PAGE, 2 | 10) && p.path == thumbnail_source(j))
+        .and_then(|p| p.frame(p.since.elapsed()));
+    if let Some(pixels) = frame.or_else(|| cached.map(|i| t.images[i].1.as_slice())) {
+        let (iw, ih) = if frame.is_some() {
+            (256, 144)
+        } else if pixels.len() == 960 * 540 * 3 {
             (960, 540)
         } else {
             (384, 216)
@@ -515,6 +669,7 @@ pub unsafe fn begin_hover(h: HWND) {
     });
 }
 pub unsafe fn clear_hover(h: HWND) {
+    target_preview(h, -1);
     KillTimer(h, HOVER_TIMER);
     HOVER = -1;
     MOTION.with(|m| *m.borrow_mut() = HoverMotion::default());
@@ -545,6 +700,7 @@ pub unsafe fn lift(c: &Canvas, h: HWND) {
     } else {
         -1
     };
+    target_preview(h, HOVER);
     let next = if matches!(HOVER, -1 | 87 | 119 | 133) {
         None
     } else {
@@ -571,7 +727,7 @@ pub unsafe fn lift(c: &Canvas, h: HWND) {
     LEVELS.with(|items| {
         for &(id, value) in items.borrow().iter() {
             if value <= 0.
-                || matches!(id, 0..=9 | 118 | 140 | 143)
+                || matches!(id, 0..=9 | 118 | 140 | 143..=145)
                 || BUTTONS.with(|b| b.borrow().contains(&id))
             {
                 continue;
