@@ -1774,6 +1774,70 @@ const NAV: [usize; 11] = [0, 10, 1, 2, 3, 4, 6, 7, 8, 5, 9];
 fn narrow(px: i32, dpi: u32) -> bool {
     px as i64 * 96 < 1060 * dpi.max(96) as i64
 }
+const SLIDE_TIMER: usize = 3;
+#[derive(Clone, Copy)]
+struct Slide {
+    start: Instant,
+    from: f64,
+    to: f64,
+}
+impl Slide {
+    fn at(self, elapsed: f64) -> f64 {
+        let t = (elapsed / 0.20).clamp(0., 1.);
+        self.from + (self.to - self.from) * (t * t * (3. - 2. * t))
+    }
+}
+thread_local! {static SLIDE:std::cell::Cell<Option<Slide>>=const{std::cell::Cell::new(None)};}
+fn progress() -> f64 {
+    SLIDE.with(|cell| {
+        cell.get()
+            .map_or(if PEEK.load(SeqCst) { 1. } else { 0. }, |a| {
+                a.at(a.start.elapsed().as_secs_f64())
+            })
+    })
+}
+unsafe fn stop_slide(h: HWND) {
+    KillTimer(h, SLIDE_TIMER);
+    SLIDE.with(|s| s.set(None));
+}
+unsafe fn animate_menu(h: HWND, opened: bool) {
+    let from = progress();
+    PEEK.store(opened, SeqCst);
+    let mut enabled = 1i32;
+    SystemParametersInfoW(
+        SPI_GETCLIENTAREAANIMATION,
+        0,
+        (&mut enabled as *mut i32).cast(),
+        0,
+    );
+    if enabled != 0 && SetTimer(h, SLIDE_TIMER, 15, None) != 0 {
+        SLIDE.with(|s| {
+            s.set(Some(Slide {
+                start: Instant::now(),
+                from,
+                to: if opened { 1. } else { 0. },
+            }))
+        });
+    } else {
+        stop_slide(h);
+    }
+    InvalidateRect(h, null(), 0);
+}
+#[test]
+fn slide_is_reversible() {
+    let mut a = Slide {
+        start: Instant::now(),
+        from: 0.,
+        to: 1.,
+    };
+    assert_eq!(a.at(0.), 0.);
+    assert_eq!(a.at(0.1), 0.5);
+    assert_eq!(a.at(0.22), 1.);
+    a.from = a.at(0.1);
+    a.to = 0.;
+    assert_eq!(a.at(0.), 0.5);
+    assert_eq!(a.at(0.2), 0.);
+}
 const MENU_DELAY: u32 = 250;
 const MENU_TIMER: usize = 2;
 static MENU_ARMED: AtomicBool = AtomicBool::new(false);
@@ -1784,7 +1848,8 @@ unsafe fn cancel_hover(h: HWND) {
 }
 unsafe fn dismiss_menu(h: HWND) {
     cancel_hover(h);
-    if PEEK.swap(false, SeqCst) {
+    if PEEK.load(SeqCst) {
+        animate_menu(h, false);
         live::HOVER = -1;
         library::resize(h);
         position_editor(h);
@@ -2275,8 +2340,38 @@ unsafe fn paint(h: HWND) {
     c.button(921 + dx, 623 + dy, 91, "Skip", false, 51);
     drop(s);
     let rail = sw == 58;
-    let overlay = rail && PEEK.load(SeqCst);
-    let sw = if overlay { 205 } else { sw };
+    let amount = if rail { progress() } else { 1. };
+    let overlay = rail && (amount > 0. || PEEK.load(SeqCst));
+    let shift = if overlay {
+        ((1. - amount) * 56.).round() as i32
+    } else {
+        0
+    };
+    // Copy just the part of the workspace behind the sliding panel.
+    let mut backdrop = None;
+    if overlay && amount < 1. {
+        let start = 58 * v.w / 1060;
+        let width = (147 + shift) * v.w / 1060 + 2;
+        let bg = CreateCompatibleDC(dc);
+        let snapshot = CreateCompatibleBitmap(dc, width, ch);
+        if !bg.is_null() && !snapshot.is_null() {
+            let prev = SelectObject(bg, snapshot);
+            let saved = SaveDC(mem);
+            SetMapMode(mem, MM_TEXT);
+            SetViewportOrgEx(mem, 0, 0, null_mut());
+            BitBlt(bg, 0, 0, width, ch, mem, start, 0, SRCCOPY);
+            RestoreDC(mem, saved);
+            backdrop = Some((bg, snapshot, prev, start, width));
+        } else {
+            if !bg.is_null() {
+                DeleteDC(bg);
+            }
+            if !snapshot.is_null() {
+                DeleteObject(snapshot);
+            }
+        }
+    }
+    let sw = if overlay { 205 + shift } else { sw };
     if overlay {
         // Keep all underlying content in place and prevent clicks through the menu.
         HITS.with(|hits| {
@@ -2303,8 +2398,8 @@ unsafe fn paint(h: HWND) {
         for i in 0..3 {
             c.rect(sx + 18 + i * 8, sy + 36 - i * 6, 5, 12 + i * 12, MINT, 5)
         }
-        c.text(sx + 49, sy + 20, 110, 22, FG, "BitWise", true);
-        c.text(sx + 50, sy + 48, 104, 11, MINT, "V I D E O", true);
+        c.text(sx + 49 + shift, sy + 20, 110, 22, FG, "BitWise", true);
+        c.text(sx + 50 + shift, sy + 48, 104, 11, MINT, "V I D E O", true);
         if !rail {
             c.text(
                 sx + 20,
@@ -2342,7 +2437,7 @@ unsafe fn paint(h: HWND) {
     }
     if rail {
         if overlay {
-            c.text(sx + 56, sy + 81, 138, 15, DIM, "Hide menu", false);
+            c.text(sx + 56 + shift, sy + 81, 138, 15, DIM, "Hide menu", false);
         }
         // Keycap and disclosure arrow share the full click target.
         let over = live::HOVER == 140;
@@ -2364,7 +2459,7 @@ unsafe fn paint(h: HWND) {
             MINT,
             if overlay { 0xe76b } else { 0xe76c },
         );
-        hit(sx + 7, sy + 77, 44, 35, 140);
+        hit(sx + 7, sy + 77, if overlay { 185 } else { 44 }, 35, 140);
     }
     for (row, &i) in NAV.iter().enumerate() {
         let y = sy
@@ -2397,7 +2492,7 @@ unsafe fn paint(h: HWND) {
         );
         if !small {
             c.text(
-                sx + 51,
+                sx + 51 + shift,
                 y + 8,
                 145,
                 16,
@@ -2410,22 +2505,32 @@ unsafe fn paint(h: HWND) {
     }
     hit(sx + 6, sy + 12, sw - 12, 58, 143);
     live::lift(&c, h);
-    if small {
-        let hover = live::HOVER;
-        let idx = if hover == 118 { 10 } else { hover };
-        let tip = if hover == 140 {
-            Some((sy + 75, "Show menu   F9"))
-        } else if hover == 143 {
-            Some((sy + 21, "About"))
-        } else {
-            NAV.iter()
-                .position(|&i| i as i32 == idx)
-                .map(|row| (sy + 124 + row as i32 * 45, TABS[idx as usize]))
-        };
-        if let Some((y, t)) = tip {
-            c.rect(sx + sw + 4, y, 160, 37, PANEL, 12);
-            c.text(sx + sw + 15, y + 6, 140, 14, FG, t, true);
-        }
+    if let Some((bg, snapshot, prev, start, width)) = backdrop {
+        let saved = SaveDC(mem);
+        SetMapMode(mem, MM_TEXT);
+        SetViewportOrgEx(mem, 0, 0, null_mut());
+        GdiAlphaBlend(
+            mem,
+            start,
+            0,
+            width,
+            ch,
+            bg,
+            0,
+            0,
+            width,
+            ch,
+            BLENDFUNCTION {
+                BlendOp: 0,
+                BlendFlags: 0,
+                SourceConstantAlpha: ((1. - amount) * 255.).round() as u8,
+                AlphaFormat: 0,
+            },
+        );
+        RestoreDC(mem, saved);
+        SelectObject(bg, prev);
+        DeleteObject(snapshot);
+        DeleteDC(bg);
     }
     RestoreDC(mem, saved);
     if cfg!(debug_assertions) && std::env::args().any(|x| x == "--render") {
@@ -2857,7 +2962,7 @@ unsafe fn click(h: HWND, id: i32) -> R<()> {
             if PEEK.load(SeqCst) {
                 dismiss_menu(h);
             } else if View::window(h).side == 58 {
-                PEEK.store(true, SeqCst);
+                animate_menu(h, true);
                 library::resize(h);
                 position_editor(h);
             }
@@ -3204,6 +3309,15 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
         }
         WM_PAINT => paint(h),
         WM_ERASEBKGND => return 1,
+        WM_TIMER if a == SLIDE_TIMER => {
+            if SLIDE.with(|s| {
+                s.get()
+                    .is_none_or(|a| a.start.elapsed() >= Duration::from_millis(200))
+            }) {
+                stop_slide(h);
+            }
+            InvalidateRect(h, null(), 0);
+        }
         WM_TIMER if a == MENU_TIMER => {
             if MENU_ARMED.load(SeqCst) {
                 cancel_hover(h);
@@ -3370,12 +3484,14 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
         }
         WM_SIZE if a == SIZE_MINIMIZED as usize => {
             cancel_hover(h);
+            stop_slide(h);
             PEEK.store(false, SeqCst);
             library::close();
             ShowWindow(h, SW_HIDE);
         }
         WM_SIZE => {
             cancel_hover(h);
+            stop_slide(h);
             PEEK.store(false, SeqCst);
             library::resize(h);
             position_editor(h);
