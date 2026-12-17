@@ -163,7 +163,9 @@ Build with stable Rust on Windows x64 using `cargo build --release --locked`. Th
 
 ## Library and folder presets
 
-**Convert → Speed** sits beside Preset. Your choice applies to the active video, all waiting conversions and new manual jobs. Choosing a different speed restarts the active video. Choosing its current speed updates the queue without losing progress. Watched folders retain their defaults for future arrivals.
+**Convert → Codec** sits between Preset and Speed. Choose AV1 or H.265 for the active video, waiting conversions and new manual jobs. A different codec restarts the active clip. Selecting its existing codec keeps progress and updates the rest of the queue. Folder defaults stay independent.
+
+**Convert → Speed** changes encoder speed. Your choice applies to the active video, all waiting conversions and new manual jobs. Choosing a different speed restarts the active video. Choosing its current speed updates the queue without losing progress. Watched folders retain their defaults for future arrivals.
 
 **Job queue → Speed** changes all waiting video conversions. To change one clip, use its speed dropdown in Grid or List. Choose Fast, Balanced or Quality. Mixed means waiting clips have different speeds. These controls leave the current encode, codec, quality target and folder defaults alone.
 

@@ -1991,14 +1991,22 @@ impl Canvas {
             if hot { MINT } else { LINE },
             level,
         );
-        if id == 117 {
+        if id == 117 && width >= 220 {
             self.text(x + 12, y + 6, 48, 15, FG, "Preset", true);
             self.rect(x + 65, y + 9, 1, 20, 0x678297, 0);
             self.text(x + 76, y + 7, 128, 14, FG, label, true);
             self.text(x + 206, y + 5, 20, 15, FG, "▾", true);
-        } else if id == 150 {
-            let offset = if width > 120 {
-                self.text(x + 11, y + 6, 50, 15, FG, "Speed", true);
+        } else if matches!(id, 117 | 150 | 151) {
+            let offset = if width > 120 && id != 117 {
+                self.text(
+                    x + 11,
+                    y + 6,
+                    50,
+                    15,
+                    FG,
+                    if id == 151 { "Codec" } else { "Speed" },
+                    true,
+                );
                 self.rect(x + 62, y + 9, 1, 20, 0x678297, 0);
                 72
             } else {
@@ -2866,15 +2874,21 @@ unsafe fn paint(h: HWND) {
     };
     let speed_width = if PAGE != 1 || s.active.is_some_and(|i| d.jobs[i].action != "Convert") {
         0
-    } else if dx + inset >= 65 {
+    } else if dx + inset >= 185 {
         185
     } else {
         127
     };
+    let (codec_width, preset_width) = match speed_width {
+        0 => (0, 228),
+        185 => (166, 228),
+        _ => (106, 158),
+    };
+    let shift = speed_width + codec_width + preset_width - 228;
     c.text(
         254 - inset,
         615 + dy,
-        298 + dx + inset - speed_width,
+        298 + dx + inset - shift,
         15,
         MINT,
         &label,
@@ -2883,7 +2897,7 @@ unsafe fn paint(h: HWND) {
     c.text(
         254 - inset,
         640 + dy,
-        298 + dx + inset - speed_width,
+        298 + dx + inset - shift,
         13,
         DIM,
         &s.active.map(|i| name(&d.jobs[i].path)).unwrap_or(format!(
@@ -2893,14 +2907,23 @@ unsafe fn paint(h: HWND) {
         false,
     );
     c.button(
-        565 + dx - speed_width,
+        565 + dx - shift,
         623 + dy,
-        228,
+        preset_width,
         PROFILES[o.profile],
         false,
         117,
     );
     if speed_width > 0 {
+        let codec = s.active.map_or(o.codec, |i| d.jobs[i].opt.codec);
+        c.button(
+            805 + dx - speed_width - codec_width,
+            623 + dy,
+            codec_width - 12,
+            CODECS[codec_family(codec)],
+            false,
+            151,
+        );
         let speed = s.active.map_or(o.speed, |i| d.jobs[i].opt.speed);
         c.button(
             805 + dx - speed_width,
@@ -3565,6 +3588,15 @@ fn change_batch_speed(s: &mut State, expected: Option<usize>, speed: usize) -> b
 #[test]
 #[ignore = "runs isolated AV1 speed restart with FFmpeg"]
 fn restart_speed_encode() {
+    restart_encode(false)
+}
+#[test]
+#[ignore = "runs isolated codec switch with FFmpeg"]
+fn restart_codec_encode() {
+    restart_encode(true)
+}
+#[cfg(test)]
+fn restart_encode(switch: bool) {
     STATE.set(Default::default()).ok().unwrap();
     let dir = std::env::temp_dir().join(format!("BitWise-Speed-{}-{}", std::process::id(), now()));
     fs::create_dir(&dir).unwrap();
@@ -3585,6 +3617,7 @@ fn restart_speed_encode() {
         )
         .unwrap();
         let old = Opt {
+            codec: 1,
             speed: 2,
             ..Default::default()
         };
@@ -3598,12 +3631,16 @@ fn restart_speed_encode() {
             });
             s.active = Some(0);
         }
-        let signal = thread::spawn(|| {
+        let signal = thread::spawn(move || {
             for _ in 0..500 {
                 if PID.load(SeqCst) != 0 {
                     thread::sleep(Duration::from_millis(200));
                     let mut s = state().lock().unwrap();
-                    assert!(change_batch_speed(&mut s, Some(0), 0));
+                    assert!(if switch {
+                        change_batch_codec(&mut s, Some(0), 2)
+                    } else {
+                        change_batch_speed(&mut s, Some(0), 0)
+                    });
                     STOP.store(true, SeqCst);
                     return;
                 }
@@ -3622,12 +3659,12 @@ fn restart_speed_encode() {
             s.restart = false;
             s.d.jobs[0].opt.clone()
         };
-        assert_eq!(fast.speed, 0);
+        assert_eq!(fast.speed, if switch { 2 } else { 0 });
         let out = file("fast.mp4");
-        encode(&src.0, &out.0, &fast, 1, 1200, false, None).unwrap();
+        encode(&src.0, &out.0, &fast, fast.codec, 1200, false, None).unwrap();
         let meta = probe(&out.0, true).unwrap();
         let v = video(&meta).unwrap();
-        assert!(matches_output(v, 1, 10));
+        assert!(matches_output(v, if switch { 2 } else { 1 }, 10));
         assert_eq!(v["nb_read_frames"], "120");
     }
     fs::remove_dir(dir).unwrap();
@@ -3667,22 +3704,119 @@ fn current_speed_scope() {
     assert_eq!(waiting_speed(&s.d), Some(2));
     assert_eq!(s.d.jobs[0].opt.speed, 0);
 }
+fn codec_family(codec: usize) -> usize {
+    if codec == 0 {
+        0
+    } else if av1_mode(codec) {
+        1
+    } else {
+        2
+    }
+}
+fn change_batch_codec(s: &mut State, expected: Option<usize>, codec: usize) -> bool {
+    // Keep a compatible hardware encoder when the selected format already matches.
+    let set = |o: &mut Opt| {
+        if codec_family(o.codec) != codec {
+            o.codec = codec;
+        }
+    };
+    set(&mut s.d.opt);
+    for j in s.d.jobs.iter_mut().filter(|j| waiting(j)) {
+        set(&mut j.opt);
+    }
+    let Some(i) = expected else { return false };
+    if s.active != Some(i) || s.committing {
+        return false;
+    }
+    let j = &mut s.d.jobs[i];
+    if j.status != "Running" || j.action != "Convert" || codec_family(j.opt.codec) == codec {
+        return false;
+    }
+    j.opt.codec = codec;
+    s.restart = true;
+    s.stage = "Restarting with new codec…".into();
+    true
+}
+#[test]
+fn batch_codec_scope() {
+    let mut s = State::default();
+    for (status, action, codec) in [
+        ("Running", "Convert", 4),
+        ("Queued", "Convert", 2),
+        ("Queued", "Convert", 0),
+        ("Saved", "Convert", 1),
+        ("Queued", "Audio", 1),
+    ] {
+        s.d.jobs.push(Job {
+            status: status.into(),
+            action: action.into(),
+            opt: Opt {
+                codec,
+                speed: 2,
+                profile: 4,
+                recycle: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    }
+    s.active = Some(0);
+    assert!(!change_batch_codec(&mut s, Some(0), 1));
+    assert_eq!(s.d.jobs[0].opt.codec, 4);
+    assert!(s.d.jobs[1..3].iter().all(|j| j.opt.codec == 1));
+    s.committing = true;
+    assert!(!change_batch_codec(&mut s, Some(0), 2));
+    s.committing = false;
+    assert!(!change_batch_codec(&mut s, Some(1), 2));
+    assert!(change_batch_codec(&mut s, Some(0), 2));
+    assert!(
+        s.restart
+            && s.d.jobs[..3].iter().all(|j| j.opt.codec == 2
+                && j.opt.speed == 2
+                && j.opt.profile == 4
+                && j.opt.recycle)
+    );
+    assert!(s.d.jobs[3..].iter().all(|j| j.opt.codec == 1));
+    assert_eq!(s.d.opt.codec, 2);
+}
+unsafe fn batch_codec_menu(h: HWND) {
+    let (expected, current) = {
+        let s = state().lock().unwrap();
+        let codec = s.active.map_or(s.d.opt.codec, |i| s.d.jobs[i].opt.codec);
+        (s.active, codec)
+    };
+    if let Some(codec) = pick_codec(
+        h,
+        current,
+        "Queue + new jobs • codec change restarts active clip",
+    ) {
+        let mut s = state().lock().unwrap();
+        if change_batch_codec(&mut s, expected, codec) {
+            STOP.store(true, SeqCst);
+        }
+        save(&mut s);
+    }
+}
 unsafe fn folder_codec_menu(h: HWND, idx: usize) {
     let (path, current) = {
         let s = state().lock().unwrap();
         let Some(r) = s.d.rules.get(idx) else { return };
         (r.path.clone(), r.opt.codec)
     };
+    if let Some(codec) = pick_codec(h, current, "Folder codec • waiting and new clips") {
+        let mut s = state().lock().unwrap();
+        if s.d.rules.get(idx).is_some_and(|r| r.path == path) {
+            update_folder(&mut s.d, idx, FolderChange::Codec(codec));
+            save(&mut s);
+        }
+    }
+}
+unsafe fn pick_codec(h: HWND, current: usize, title: &str) -> Option<usize> {
     let menu = CreatePopupMenu();
     if menu.is_null() {
-        return;
+        return None;
     }
-    AppendMenuW(
-        menu,
-        MF_DISABLED | MF_GRAYED,
-        0,
-        w("Folder codec • waiting and new clips").as_ptr(),
-    );
+    AppendMenuW(menu, MF_DISABLED | MF_GRAYED, 0, w(title).as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     for codec in [1, 2] {
         let checked = current != 0 && av1_mode(current) == av1_mode(codec);
@@ -3697,13 +3831,7 @@ unsafe fn folder_codec_menu(h: HWND, idx: usize) {
     GetCursorPos(&mut p);
     let choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, 0, h, null());
     DestroyMenu(menu);
-    if matches!(choice, 1 | 2) {
-        let mut s = state().lock().unwrap();
-        if s.d.rules.get(idx).is_some_and(|r| r.path == path) {
-            update_folder(&mut s.d, idx, FolderChange::Codec(choice as usize));
-            save(&mut s);
-        }
-    }
+    matches!(choice, 1 | 2).then_some(choice as usize)
 }
 unsafe fn speed_menu(h: HWND, id: i32) {
     let expected;
@@ -3840,10 +3968,10 @@ unsafe fn choose_profile(
                 - v.left
                 - v.side
                 - if PAGE == 1 {
-                    if v.extra + 205 - v.left - v.side >= 65 {
-                        185
+                    if v.extra + 205 - v.left - v.side >= 185 {
+                        351
                     } else {
-                        127
+                        163
                     }
                 } else {
                     0
@@ -4022,6 +4150,7 @@ unsafe fn click(h: HWND, id: i32) -> R<()> {
         }
         141 => library::select(None),
         142 => library::recompress(h)?,
+        151 => batch_codec_menu(h),
         5_000_000.. => folder_codec_menu(h, (id - 5_000_000) as usize),
         149 | 150 | 3_000_000..=4_999_999 => speed_menu(h, id),
         2_000_000..=2_999_999 => library::select(Some((id - 2_000_000) as usize)),
