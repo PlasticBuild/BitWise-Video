@@ -3368,15 +3368,18 @@ const SPEEDS: [&str; 3] = ["Fast", "Balanced", "Quality"];
 fn waiting(j: &Job) -> bool {
     j.status == "Queued" && j.action == "Convert"
 }
+fn set_waiting_speed(d: &mut Data, speed: usize) {
+    for j in d.jobs.iter_mut().filter(|j| waiting(j)) {
+        j.opt.speed = speed;
+    }
+}
 fn set_speed(d: &mut Data, id: i32, speed: usize) {
     if id >= 4_000_000 {
         if let Some(r) = d.rules.get_mut((id - 4_000_000) as usize) {
             r.opt.speed = speed
         }
     } else if id == 149 {
-        for j in d.jobs.iter_mut().filter(|j| waiting(j)) {
-            j.opt.speed = speed
-        }
+        set_waiting_speed(d, speed)
     } else if let Some(j) = d
         .jobs
         .get_mut((id - 3_000_000) as usize)
@@ -3390,12 +3393,14 @@ fn waiting_speed(d: &Data) -> Option<usize> {
     let first = it.next()?;
     it.all(|i| i == first).then_some(first)
 }
-fn change_current_speed(s: &mut State, expected: Option<usize>, speed: usize) -> bool {
+fn change_batch_speed(s: &mut State, expected: Option<usize>, speed: usize) -> bool {
+    s.d.opt.speed = speed;
+    set_waiting_speed(&mut s.d, speed);
+    // The job may have advanced while the menu was open. Only restart the displayed clip.
     if s.active != expected || s.committing {
         return false;
     }
     let Some(i) = expected else {
-        s.d.opt.speed = speed;
         return false;
     };
     let j = &mut s.d.jobs[i];
@@ -3448,7 +3453,7 @@ fn restart_speed_encode() {
                 if PID.load(SeqCst) != 0 {
                     thread::sleep(Duration::from_millis(200));
                     let mut s = state().lock().unwrap();
-                    assert!(change_current_speed(&mut s, Some(0), 0));
+                    assert!(change_batch_speed(&mut s, Some(0), 0));
                     STOP.store(true, SeqCst);
                     return;
                 }
@@ -3480,7 +3485,7 @@ fn restart_speed_encode() {
 #[test]
 fn current_speed_scope() {
     let mut s = State::default();
-    for status in ["Running", "Queued"] {
+    for status in ["Running", "Queued", "Queued"] {
         s.d.jobs.push(Job {
             action: "Convert".into(),
             status: status.into(),
@@ -3493,17 +3498,24 @@ fn current_speed_scope() {
         });
     }
     s.active = Some(0);
-    assert!(!change_current_speed(&mut s, Some(0), 1));
-    assert!(!change_current_speed(&mut s, Some(1), 2));
+    s.d.jobs[1].opt.speed = 2;
+    assert!(!change_batch_speed(&mut s, Some(0), 1));
+    assert_eq!(waiting_speed(&s.d), Some(1));
+    assert!(!change_batch_speed(&mut s, Some(1), 2));
     s.committing = true;
-    assert!(!change_current_speed(&mut s, Some(0), 2));
+    assert!(!change_batch_speed(&mut s, Some(0), 2));
     assert!(!s.restart);
     s.committing = false;
-    assert!(change_current_speed(&mut s, Some(0), 0));
+    assert!(change_batch_speed(&mut s, Some(0), 0));
     assert!(s.restart && s.d.jobs[0].opt.recycle);
     assert_eq!(s.d.jobs[0].opt.speed, 0);
-    assert_eq!(s.d.jobs[1].opt.speed, 1);
-    assert_eq!(s.d.opt.speed, 1);
+    assert_eq!(waiting_speed(&s.d), Some(0));
+    assert_eq!(s.d.opt.speed, 0);
+    s.active = None;
+    s.d.jobs[0].status = "Saved".into();
+    assert!(!change_batch_speed(&mut s, None, 2));
+    assert_eq!(waiting_speed(&s.d), Some(2));
+    assert_eq!(s.d.jobs[0].opt.speed, 0);
 }
 unsafe fn speed_menu(h: HWND, id: i32) {
     let expected;
@@ -3517,11 +3529,11 @@ unsafe fn speed_menu(h: HWND, id: i32) {
                     return;
                 }
                 (
-                    "Current clip • changing speed restarts encoding",
+                    "Queue + new jobs • speed change restarts active clip",
                     Some(d.jobs[i].opt.speed),
                 )
             } else {
-                ("Speed for new manual conversions", Some(d.opt.speed))
+                ("Speed for queue + new manual jobs", Some(d.opt.speed))
             }
         } else if id >= 4_000_000 {
             let Some(r) = d.rules.get((id - 4_000_000) as usize) else {
@@ -3558,7 +3570,7 @@ unsafe fn speed_menu(h: HWND, id: i32) {
     if (1..=3).contains(&choice) {
         let mut s = state().lock().unwrap();
         if id == 150 {
-            if change_current_speed(&mut s, expected, choice as usize - 1) {
+            if change_batch_speed(&mut s, expected, choice as usize - 1) {
                 STOP.store(true, SeqCst);
             }
         } else {
