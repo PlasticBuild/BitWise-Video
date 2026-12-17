@@ -212,8 +212,6 @@ struct Data {
     hardware: String,
     #[serde(default)]
     list_view: bool,
-    #[serde(default)]
-    collapsed: bool,
 }
 #[derive(Default)]
 struct State {
@@ -1730,7 +1728,33 @@ fn profile(o: &Opt) -> String {
 fn done(j: &Job) -> bool {
     matches!(j.status.as_str(), "Saved" | "Replaced")
 }
-static COLLAPSED: AtomicBool = AtomicBool::new(false);
+// The menu is pinned at the design width. A temporary opening is never persisted.
+static PEEK: AtomicBool = AtomicBool::new(false);
+const NAV: [usize; 11] = [0, 10, 1, 2, 3, 4, 6, 7, 8, 5, 9];
+fn narrow(px: i32, dpi: u32) -> bool {
+    px as i64 * 96 < 1060 * dpi.max(96) as i64
+}
+unsafe fn dismiss_menu(h: HWND) {
+    if PEEK.swap(false, SeqCst) {
+        live::HOVER = -1;
+        library::resize(h);
+        position_editor(h);
+        InvalidateRect(h, null(), 0);
+    }
+}
+#[test]
+fn responsive_menu() {
+    for dpi in [96, 120, 144, 192] {
+        let breakpoint = (1060 * dpi / 96) as i32;
+        assert!(!narrow(breakpoint, dpi));
+        assert!(narrow(breakpoint - 1, dpi));
+    }
+    let mut tabs = NAV;
+    tabs.sort();
+    assert_eq!(tabs, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    assert_eq!(TABS[NAV[1]], "Library");
+    assert_eq!(TABS[NAV[10]], "About");
+}
 #[derive(Clone, Copy)]
 struct View {
     w: i32,
@@ -1778,7 +1802,7 @@ impl View {
             r.right,
             r.bottom,
             GetDpiForWindow(hwnd).max(96),
-            COLLAPSED.load(SeqCst),
+            narrow(r.right, GetDpiForWindow(hwnd)) && !PEEK.load(SeqCst),
             matches!(PAGE, 0 | 2 | 10) || (PAGE == 1 && !live::SETTINGS),
         )
     }
@@ -1921,52 +1945,39 @@ unsafe fn paint(h: HWND) {
             false,
         );
     }
-    let bx = sx + sw - 48;
-    c.rect(bx, sy + 24, 38, 38, LINE, 13);
-    c.text(
-        bx + 11,
-        sy + 27,
-        25,
-        20,
-        FG,
-        if small { "»" } else { "«" },
-        true,
-    );
-    hit(bx, sy + 24, 38, 38, 140);
-    for (i, title) in TABS.iter().enumerate() {
-        let y = sy + 87 + i as i32 * 45;
-        let on = PAGE == i as i32;
-        let id = if i == 10 { 118 } else { i as i32 };
-        if on || live::HOVER == id {
-            c.rect(sx + 6, y, sw - 12, 42, if on { 0x1e393e } else { LINE }, 14);
+    if small {
+        for i in 0..3 {
+            c.rect(sx + 18 + i * 8, sy + 36 - i * 6, 5, 12 + i * 12, MINT, 5)
         }
-        if on {
-            c.rect(sx + 6, y + 10, 3, 22, MINT, 3)
+        c.rect(sx + 9, sy + 75, 40, 40, LINE, 12);
+        for i in 0..3 {
+            c.rect(sx + 20, sy + 88 + i * 6, 18, 2, FG, 2)
         }
-        if small {
-            let icons = ["▥", "▶", "☷", "⊞", "↺", "◇", "⚙", "◐", "≡", "ⓘ", "▦"];
-            c.text(
-                sx + 18,
-                y + 5,
-                32,
-                20,
-                if on { MINT } else { FG },
-                icons[i],
-                false,
-            );
-        } else {
+        hit(sx + 9, sy + 75, 40, 40, 140);
+    } else {
+        for (row, &i) in NAV.iter().enumerate() {
+            let y = sy + 87 + row as i32 * 45;
+            let on = PAGE == i as i32;
+            let id = if i == 10 { 118 } else { i as i32 };
+            if on || live::HOVER == id {
+                c.rect(sx + 6, y, sw - 12, 42, if on { 0x1e393e } else { LINE }, 14);
+            }
+            if on {
+                c.rect(sx + 6, y + 10, 3, 22, MINT, 3)
+            }
             c.text(
                 sx + 24,
                 y + 8,
                 160,
                 16,
                 if on { MINT } else { FG },
-                title,
+                TABS[i],
                 on,
             );
+            hit(sx + 6, y, sw - 12, 42, id);
         }
-        hit(sx + 6, y, sw - 12, 42, id);
     }
+    hit(sx + 6, sy + 12, sw - 12, 58, 143);
     c.text(238, 20, 580, 30, FG, TABS[PAGE as usize], true);
     c.text(
         239,
@@ -2294,14 +2305,6 @@ unsafe fn paint(h: HWND) {
     c.button(921 + dx, 623 + dy, 91, "Skip", false, 51);
     drop(s);
     live::lift(&c, h);
-    if small {
-        let idx = if live::HOVER == 118 { 10 } else { live::HOVER };
-        if (0..11).contains(&idx) {
-            let y = sy + 88 + idx * 45;
-            c.rect(sx + sw + 3, y, 165, 38, PANEL, 14);
-            c.text(sx + sw + 15, y + 6, 146, 15, FG, TABS[idx as usize], true);
-        }
-    }
     RestoreDC(mem, saved);
     if cfg!(debug_assertions) && std::env::args().any(|x| x == "--render") {
         SelectObject(mem, old);
@@ -2728,14 +2731,13 @@ unsafe fn click(h: HWND, id: i32) -> R<()> {
         }
         121..=127 => update::click(id)?,
         140 => {
-            COLLAPSED.fetch_xor(true, SeqCst);
-            {
-                let mut s = state().lock().unwrap();
-                s.d.collapsed = COLLAPSED.load(SeqCst);
-                save(&mut s);
+            if View::window(h).side == 58 {
+                PEEK.store(true, SeqCst);
+                library::resize(h);
+                position_editor(h);
             }
-            library::resize(h);
         }
+        143 => click(h, 9)?,
         130..=132 => {
             library::control(id, 0);
             if id == 130 {
@@ -3152,10 +3154,18 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
             }
         }
         0x02a3 => {
+            dismiss_menu(h);
             live::HOVER = -1;
             InvalidateRect(h, null(), 0);
         }
         WM_MOUSEMOVE => {
+            if PEEK.load(SeqCst) {
+                let v = View::window(h);
+                let (x, y) = v.local(b as i16 as i32, (b >> 16) as i16 as i32);
+                if x < v.left || x >= v.left + v.side || y < v.top || y >= v.top + v.full_height {
+                    dismiss_menu(h);
+                }
+            }
             let (mx, my) = View::window(h).local(b as i16 as i32, (b >> 16) as i16 as i32);
             if live::DRAG {
                 live::scroll(my);
@@ -3185,10 +3195,12 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
             }
         }
         WM_SIZE if a == SIZE_MINIMIZED as usize => {
+            PEEK.store(false, SeqCst);
             library::close();
             ShowWindow(h, SW_HIDE);
         }
         WM_SIZE => {
+            PEEK.store(false, SeqCst);
             library::resize(h);
             position_editor(h);
             InvalidateRect(h, null(), 0);
@@ -3276,7 +3288,7 @@ unsafe fn ui() {
     }
     style_caption(h);
     live::LIST = state().lock().unwrap().d.list_view;
-    COLLAPSED.store(state().lock().unwrap().d.collapsed, SeqCst);
+
     if cfg!(debug_assertions) && std::env::args().any(|x| x == "--render") {
         if let (Ok(a), Ok(b)) = (std::env::var("BW_WIDTH"), std::env::var("BW_HEIGHT")) {
             MoveWindow(h, 0, 0, a.parse().unwrap(), b.parse().unwrap(), 0);
