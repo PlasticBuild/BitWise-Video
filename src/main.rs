@@ -1787,8 +1787,9 @@ fn done(j: &Job) -> bool {
 // The menu is pinned at the design width. A temporary opening is never persisted.
 static PEEK: AtomicBool = AtomicBool::new(false);
 const NAV: [usize; 11] = [0, 10, 1, 2, 3, 4, 6, 7, 8, 5, 9];
+const COMPACT_WIDTH: i64 = 940;
 fn narrow(px: i32, dpi: u32) -> bool {
-    px as i64 * 96 < 1060 * dpi.max(96) as i64
+    px as i64 * 96 < COMPACT_WIDTH * dpi.max(96) as i64
 }
 const LEAVE_TIMER: usize = 4;
 const PAGE_TIMER: usize = 5;
@@ -2058,7 +2059,8 @@ unsafe fn dismiss_menu(h: HWND) {
 #[test]
 fn responsive_menu() {
     for dpi in [96, 120, 144, 192] {
-        let breakpoint = (1060 * dpi / 96) as i32;
+        let breakpoint = (940 * dpi / 96) as i32;
+        assert!(!narrow((1042 * dpi / 96) as i32, dpi));
         assert!(!narrow(breakpoint, dpi));
         assert!(narrow(breakpoint - 1, dpi));
     }

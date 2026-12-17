@@ -56,7 +56,7 @@ For example, 100 one-minute clips averaging 20 Mbps take up about **15 GB**. If 
 
 ## Interface
 
-**Compact navigation** keeps the queue visible while you browse. Hover over the icons for 250 ms, click the F9 button or press F9. If your pointer slips outside, you have 100 ms to move back before the menu starts closing. Page changes use a short fade and upward motion. BitWise respects the Windows animation preference.
+**Compact navigation** appears below 940 logical pixels of window width. Above that threshold the full sidebar stays visible. Hover over the icons for 250 ms, click the F9 button or press F9. If your pointer slips outside, you have 100 ms to move back before the menu starts closing. Page changes use a short fade and upward motion. BitWise respects the Windows animation preference.
 
 | Compact queue | Expanded menu |
 | --- | --- |
