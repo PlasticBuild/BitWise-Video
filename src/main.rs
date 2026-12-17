@@ -1128,7 +1128,8 @@ fn files(p: &str, rec: bool, out: &mut Vec<String>) {
         }
     }
 }
-fn queue(paths: Vec<String>, o: Opt, action: &str, watched: bool) {
+fn queue(paths: Vec<String>, o: Opt, action: &str, source: Option<&str>) {
+    let watched = source.is_some();
     let list: Vec<_> = paths
         .into_iter()
         .filter(|x| isvideo(x))
@@ -1152,8 +1153,19 @@ fn queue(paths: Vec<String>, o: Opt, action: &str, watched: bool) {
         {
             continue;
         }
-        let mut tuned = o.clone();
-        if o.profile == 0 && o.adaptive {
+        let mut tuned = if let Some(folder) = source {
+            let Some(idx) = source_rule(&s.d.rules, &p) else {
+                continue;
+            };
+            let rule = &s.d.rules[idx];
+            if !rule.enabled || rule.path != folder {
+                continue;
+            }
+            rule.opt.clone()
+        } else {
+            o.clone()
+        };
+        if tuned.profile == 0 && tuned.adaptive {
             match lab::classify(&p) {
                 "Call of Duty" | "Competitive FPS" => {
                     tuned.profile = 2;
@@ -1218,17 +1230,7 @@ fn watch() {
                 }
             }
             if !ready.is_empty() {
-                let rule = state()
-                    .lock()
-                    .unwrap()
-                    .d
-                    .rules
-                    .iter()
-                    .find(|v| v.enabled && v.path == r.path)
-                    .cloned();
-                if let Some(current) = rule {
-                    queue(ready, current.opt, "Convert", true)
-                }
+                queue(ready, r.opt, "Convert", Some(&r.path));
             }
         }
         prev = next;
@@ -2494,7 +2496,7 @@ unsafe fn paint(h: HWND) {
             "Lifetime conversion totals on this computer",
             if live::SETTINGS{"Presets update the batch. Other settings default to new jobs."}else{"Live source preview and encoding progress. Verification follows encoding."},
             "Scroll through upcoming videos. Select the running clip to see live progress.",
-            "Choose a preset per folder. Changes apply to new files only.",
+            "Changes apply to waiting conversions and new clips from this folder.",
             "Select an entry for verification results and comparison scores.",
             "Automatic pauses apply to manual and watched jobs.","Performance, recovery and library tools. Click a tile to change its setting or run a tool.","Original on the left, export on the right. Drag the divider to inspect the same frame.","Advanced controls apply to new jobs. Enter zero to disable a numeric override.","Version, software updates and Windows integration.",
             if library::PLAYING.load(SeqCst){"Click the timeline to seek."}else{"Browse by folder, play a clip or convert videos with a different codec."},
@@ -2716,7 +2718,7 @@ unsafe fn paint(h: HWND) {
                 596,
                 14,
                 MINT,
-                "Preset and encoder speed apply to new videos in each folder.",
+                "Changing a preset or speed leaves the running clip alone.",
                 true,
             )
         } else if history {
@@ -3368,6 +3370,107 @@ const SPEEDS: [&str; 3] = ["Fast", "Balanced", "Quality"];
 fn waiting(j: &Job) -> bool {
     j.status == "Queued" && j.action == "Convert"
 }
+fn source_rule(rules: &[Rule], file: &str) -> Option<usize> {
+    let path = std::path::Path::new(file);
+    for (level, parent) in path.ancestors().skip(1).enumerate() {
+        if let Some(idx) = rules.iter().position(|r| {
+            (level == 0 || r.opt.recursive)
+                && std::path::Path::new(&r.path.to_lowercase())
+                    == std::path::Path::new(&parent.to_string_lossy().to_lowercase())
+        }) {
+            return Some(idx);
+        }
+    }
+    None
+}
+enum FolderChange {
+    Preset(usize),
+    Speed(usize),
+}
+fn update_folder(d: &mut Data, idx: usize, change: FolderChange) {
+    let Some(rule) = d.rules.get_mut(idx) else {
+        return;
+    };
+    match change {
+        FolderChange::Speed(speed) => rule.opt.speed = speed,
+        FolderChange::Preset(profile) => folder_preset(&mut rule.opt, profile),
+    }
+    let opt = rule.opt.clone();
+    for j in d.jobs.iter_mut().filter(|j| waiting(j)) {
+        if source_rule(&d.rules, &j.path) != Some(idx) {
+            continue;
+        }
+        match change {
+            FolderChange::Speed(_) => j.opt.speed = opt.speed,
+            FolderChange::Preset(_) => {
+                j.opt.profile = opt.profile;
+                j.opt.quality = opt.quality;
+                j.opt.rate = opt.rate;
+                j.opt.crf = opt.crf;
+                j.opt.adaptive = false;
+            }
+        }
+    }
+}
+#[test]
+fn folder_queue_scope() {
+    let mut d = Data::default();
+    for path in [r"C:\Clips\", r"C:\Clips\Separate"] {
+        d.rules.push(Rule {
+            path: path.into(),
+            enabled: true,
+            opt: Opt {
+                speed: 1,
+                recursive: false,
+                ..Default::default()
+            },
+        });
+    }
+    for (file, status, action) in [
+        ("clips/a.mp4", "Queued", "Convert"),
+        ("Clips/b.mp4", "Queued", "Convert"),
+        ("Clips/sub/c.mp4", "Queued", "Convert"),
+        ("Clips/Separate/d.mp4", "Queued", "Convert"),
+        ("ClipsExtra/e.mp4", "Queued", "Convert"),
+        ("Clips/f.mp4", "Running", "Convert"),
+        ("Clips/g.mp4", "Saved", "Convert"),
+        ("Clips/h.mp4", "Queued", "Audio"),
+    ] {
+        d.jobs.push(Job {
+            path: format!("C:/{file}"),
+            status: status.into(),
+            action: action.into(),
+            watched: file.ends_with("b.mp4"),
+            opt: Opt {
+                profile: 1,
+                speed: 2,
+                codec: 1,
+                recycle: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    }
+    update_folder(&mut d, 0, FolderChange::Speed(0));
+    assert!(d.jobs[..2]
+        .iter()
+        .all(|j| j.opt.speed == 0 && j.opt.profile == 1));
+    assert!(d.jobs[2..].iter().all(|j| j.opt.speed == 2));
+    d.rules[0].opt.recursive = true;
+    update_folder(&mut d, 0, FolderChange::Preset(4));
+    let d: Data = serde_json::from_slice(&serde_json::to_vec(&d).unwrap()).unwrap();
+    assert!(d.jobs[..3].iter().all(|j| j.opt.profile == 4
+        && j.opt.rate == 4400
+        && j.opt.quality == 88
+        && j.opt.recycle
+        && j.opt.codec == 1));
+    assert_eq!(d.jobs[2].opt.speed, 2);
+    assert!(d.jobs[3..]
+        .iter()
+        .all(|j| j.opt.profile == 1 && j.opt.speed == 2));
+    assert_eq!(d.rules[0].opt.speed, 0);
+    assert_eq!(d.rules[1].opt.speed, 1);
+}
 fn set_waiting_speed(d: &mut Data, speed: usize) {
     for j in d.jobs.iter_mut().filter(|j| waiting(j)) {
         j.opt.speed = speed;
@@ -3375,9 +3478,7 @@ fn set_waiting_speed(d: &mut Data, speed: usize) {
 }
 fn set_speed(d: &mut Data, id: i32, speed: usize) {
     if id >= 4_000_000 {
-        if let Some(r) = d.rules.get_mut((id - 4_000_000) as usize) {
-            r.opt.speed = speed
-        }
+        update_folder(d, (id - 4_000_000) as usize, FolderChange::Speed(speed));
     } else if id == 149 {
         set_waiting_speed(d, speed)
     } else if let Some(j) = d
@@ -3539,7 +3640,7 @@ unsafe fn speed_menu(h: HWND, id: i32) {
             let Some(r) = d.rules.get((id - 4_000_000) as usize) else {
                 return;
             };
-            ("Folder speed • future clips", Some(r.opt.speed))
+            ("Folder speed • waiting and new clips", Some(r.opt.speed))
         } else if id == 149 {
             ("Speed for all waiting conversions", waiting_speed(d))
         } else {
@@ -3885,8 +3986,7 @@ unsafe fn click(h: HWND, id: i32) -> R<()> {
             let rule = state().lock().unwrap().d.rules[idx].clone();
             if let Some(profile) = choose_profile(h, false, rule.opt.profile, Some(&rule.path)) {
                 let mut s = state().lock().unwrap();
-                let opt = &mut s.d.rules[idx].opt;
-                folder_preset(opt, profile);
+                update_folder(&mut s.d, idx, FolderChange::Preset(profile));
                 save(&mut s);
             }
         }
@@ -3934,7 +4034,7 @@ unsafe fn click(h: HWND, id: i32) -> R<()> {
                     13 => "Audio",
                     _ => "Convert",
                 },
-                false,
+                None,
             );
             PAGE = 2;
             live::TOP = 0;

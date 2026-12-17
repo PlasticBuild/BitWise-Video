@@ -313,7 +313,7 @@ pub unsafe fn click_tool(h: HWND, id: i32) -> R<()> {
                 let mut o = state().lock().unwrap().d.opt.clone();
                 o.recycle = false;
                 files(p, o.recursive, &mut list);
-                queue(list, o, "Analyze", false);
+                queue(list, o, "Analyze", None);
                 PAGE = 2;
             }
         }

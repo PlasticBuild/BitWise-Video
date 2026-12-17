@@ -167,8 +167,8 @@ Build with stable Rust on Windows x64 using `cargo build --release --locked`. Th
 
 **Job queue → Speed** changes all waiting video conversions. To change one clip, use its speed dropdown in Grid or List. Choose Fast, Balanced or Quality. Mixed means waiting clips have different speeds. These controls leave the current encode, codec, quality target and folder defaults alone.
 
-**Watch folders** has a speed dropdown beside each folder’s preset. Set it once for future arrivals. To change clips already waiting, use Job queue.
+**Watch folders** has a speed dropdown beside each folder’s preset. Changing either setting updates that setting for all waiting conversions from the folder, including manually added clips, and for future arrivals. Running and completed clips stay unchanged. Recursive rules include subfolders, with the closest matching watch rule taking precedence.
 
 Library displays completed video conversions from local history and opens the output at its saved path. No extra copies are created. Grid and List show the newest videos first. In-app playback uses the optional 64-bit VLC 3 desktop runtime installed in its default Windows directory. Choose a video to play, click the timeline to seek and use Back to library to stop.
 
-Add folder prompts for a preset for that batch. Watch folder stores its own preset for incoming clips. Change it from the dropdown on that folder’s row. Existing jobs keep their assigned settings until you explicitly apply a batch preset. Selecting a folder preset leaves the folder’s codec, audio and original-file handling unchanged.
+Add folder prompts for a preset for that batch. Watch folder stores its own preset for incoming clips. Change it from the dropdown on that folder’s row. Selecting a folder preset leaves the folder’s codec, audio and original-file handling unchanged.
