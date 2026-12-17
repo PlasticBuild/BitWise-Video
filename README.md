@@ -36,7 +36,7 @@ For example, 100 one-minute clips averaging 20 Mbps take up about **15 GB**. If 
 
 ![Overview showing original and converted gigabytes over 28 example conversions](docs/overview.png)
 
-**Find the clip again.** Library shows completed video exports with filenames, thumbnails and durations. Hover over a video in Library or Job queue for a muted three-second loop in its thumbnail. Previews stop when you move away and respect processing pauses. Select a Library video to play, pause, mute or seek. The library points to the output files without making another copy. Moving a file breaks its saved link.
+**Find the clip again.** Library shows completed video exports with filenames, thumbnails and durations. Hover over a video in Library or Job queue for a muted three-second loop in its thumbnail. Move left or right across the thumbnail to scrub through the clip. Previews stop when you move away and respect processing pauses. Select a Library video to play, pause, mute or seek. The library points to the output files without making another copy. Moving a file breaks its saved link.
 
 ![Library grid with illustrated video thumbnails, names, lengths and file sizes](docs/library.png)
 
@@ -79,9 +79,9 @@ For example, 100 one-minute clips averaging 20 Mbps take up about **15 GB**. If 
 
 ## Updates
 
-Automatic checks are enabled by default. Turn them off in About or use Check for updates. The app contacts the GitHub Releases API at most once per day after a successful check. A failed check may retry in 30 minutes. Only stable vMAJOR.MINOR.PATCH releases newer than the running app qualify. GitHub receives normal network request metadata, never local filenames, usage counts, settings or media.
+Automatic checks are enabled by default. Choose **Update** to download and verify the release, or **Dismiss** to skip that version. **Never show again** disables future automatic prompts when you select either button. In About, select **Update prompts: Off** to enable prompts again, clear the dismissal and check immediately. Manual checks remain available. Turn them off in About or use Check for updates. The app contacts the GitHub Releases API at most once per day after a successful check. A failed check may retry in 30 minutes. Only stable vMAJOR.MINOR.PATCH releases newer than the running app qualify. GitHub receives normal network request metadata, never local filenames, usage counts, settings or media.
 
-The updater authenticates the version and executable with the embedded RSA-3072 public key before staging or launching an update. It waits for the active conversion to end, persists the queue and restarts. The previous executable is retained as BitWiseVideo.previous. Automatic updates replace the executable only. The installer ZIP includes the updated guide and icon. Rebuilds and forks need their own release location and signing key to publish automatic updates.
+The updater authenticates the version and executable with the embedded RSA-3072 public key before staging or launching an update. It waits for the active conversion to end, persists the queue and restarts. The previous executable is retained as BitWiseVideo.previous. Approved updates replace the executable only. The installer ZIP includes the updated guide and icon. Rebuilds and forks need their own release location and signing key to publish automatic updates.
 
 ## First conversion
 
@@ -109,7 +109,7 @@ BitWise checks complete decode, frame count, dimensions, duration, audio track c
 
 - **Watch folders** indexes existing files without converting them. It checks approximately every 15 seconds while available. New or modified files must stay stable for at least 60 seconds and pass an exclusive-open check. Choose a folder where recordings are saved after capture. Avoid overlapping rules. Removing a rule does not cancel waiting jobs.
 - **Protection** monitors named applications, CPU, GPU, fullscreen activity, battery and optional idle time. Specify executable names separated by commas. Polling takes approximately three seconds. Fullscreen ChatGPT is exempt from the fullscreen heuristic. CPU and GPU limits still apply. NVIDIA temperature readings use nvidia-smi when available. No CPU temperature sensor is required. Paused processes retain memory.
-- Minimize to tray and click its icon to restore. Closing exits. Automatic startup is optional. On restart, interrupted non-replacement jobs with unchanged sources can requeue. Inspect interrupted replacements manually. After a crash check for partial .bitwise- files before retrying.
+- Close with **X** or minimize to keep processing in the system tray. Click the tray icon to restore the window. Right-click it and choose **Exit BitWise Video** to quit. Automatic startup is optional. On restart, interrupted non-replacement jobs with unchanged sources can requeue. Inspect interrupted replacements manually. After a crash check for partial .bitwise- files before retrying.
 - **Keep original is the default.** Replacement is a separate opt-in confirmation per batch or watch registration. It verifies the new file, publishes a separate export and then moves the original to the Recycle Bin or holds it beside the source under a .bitwise-recovery-…bak name. The verified MP4 receives the base name. If the final rename fails, keep the verified export under its marked name. Use local fixed disks with Recycle Bin support. Back up valuable files independently.
 - **Studio → Recovery** cycles through immediate recycling and 7, 14 or 30 days of retention. Use **Review / restore** to move a held file to a separate restored filename. On expiry the app checks both digests before requesting recycling while the app runs. Changed or missing files are left for manual review. History opens the Windows Recycle Bin. Windows controls final retention. BitWise does not empty the bin.
 - **Exact duplicates** uses SHA-256. **Replay matches** compares one frame per second for up to 50 selected recordings, first 15 minutes per clip. Reported five-second or longer matches are suggestions. No automatic cutting or deletion of overlaps.
@@ -119,7 +119,7 @@ BitWise checks complete decode, frame count, dimensions, duration, audio track c
 
 Lifetime savings compare logical source and output bytes across successful app exports. Tests, earlier manual work and retained originals are excluded from the conversion count. Actual free space may differ. The lifetime chart plots cumulative GB before (red) and after (blue) each verified conversion. Hover for precise totals. Storage report includes estimated audio reduction, time, categories, folders and drive forecast assuming the past 30 days repeat. Energy is estimated from elapsed time, including pauses, and the user-selected power assumption. It is not a meter reading.
 
-History, settings and reports are local under %LOCALAPPDATA%\BitWise Video. Close BitWise before backing up library.json. The previous state is library.bak. Do not share those files without checking recorded paths. If uninstalling, exit, remove any enabled startup shortcut in Protection, then remove only the program folder and app shortcuts. Keep the data folder and recovery files until you have reviewed them.
+History, settings and reports are local under %LOCALAPPDATA%\BitWise Video. Exit BitWise from the tray before backing up library.json. The previous state is library.bak. Do not share those files without checking recorded paths. If uninstalling, exit, remove any enabled startup shortcut in Protection, then remove only the program folder and app shortcuts. Keep the data folder and recovery files until you have reviewed them.
 
 ## Reinstall and build
 

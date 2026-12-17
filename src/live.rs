@@ -116,99 +116,302 @@ fn preview_decode_smoke() {
         .status()
         .unwrap()
         .success());
-    *PREVIEW.lock().unwrap() = Some(Preview {
-        path: file.to_string_lossy().into_owned(),
-        since: Instant::now(),
-        requested: false,
-        frames: vec![],
-    });
+    *PREVIEW.lock().unwrap() = Some(Preview::new(
+        file.to_string_lossy().into_owned(),
+        0.,
+        Some(0),
+    ));
     assert!(preview_request().is_none());
-    let worker = thread::spawn(fetch);
-    for _ in 0..80 {
-        thread::sleep(Duration::from_millis(100));
-        if !PREVIEW.lock().unwrap().as_ref().unwrap().frames.is_empty() {
-            break;
+    let worker = thread::spawn(previews);
+    for seek in [false, true] {
+        for _ in 0..100 {
+            thread::sleep(Duration::from_millis(60));
+            let slot = PREVIEW.lock().unwrap();
+            let p = slot.as_ref().unwrap();
+            if p.complete && !p.pending && p.started >= p.token {
+                break;
+            }
+        }
+        let mut slot = PREVIEW.lock().unwrap();
+        let p = slot.as_mut().unwrap();
+        if !seek {
+            assert_eq!(p.frames.len(), FRAME_COUNT * FRAME_BYTES);
+            assert_ne!(p.frame(Duration::ZERO), p.frame(Duration::from_secs(1)));
+            p.motion(75, 101);
+        } else {
+            assert!(
+                p.seconds > 3.9
+                    && p.frames.len() / FRAME_BYTES < 26
+                    && p.frames.len() / FRAME_BYTES >= 19
+            );
         }
     }
     EXIT.store(true, SeqCst);
+    wake_preview();
     worker.join().unwrap();
     std::fs::remove_file(file).unwrap();
-    let p = PREVIEW.lock().unwrap().take().unwrap();
-    assert_eq!(p.frames.len(), 24 * FRAME_BYTES);
-    assert_ne!(p.frame(Duration::ZERO), p.frame(Duration::from_secs(1)));
 }
 const FRAME_BYTES: usize = 256 * 144 * 3;
 const PREVIEW_TIMER: usize = 7;
+const FRAME_MS: u64 = 50;
+const FRAME_COUNT: usize = 60;
 struct Preview {
     path: String,
-    since: Instant,
-    requested: bool,
+    seconds: f64,
+    anchor: Option<i32>,
+    cursor: Option<f64>,
+    pending: bool,
+    token: Instant,
+    started: Instant,
     frames: Vec<u8>,
+    complete: bool,
 }
 impl Preview {
+    fn new(path: String, seconds: f64, anchor: Option<i32>) -> Self {
+        let now = Instant::now();
+        Self {
+            path,
+            seconds,
+            anchor,
+            cursor: None,
+            pending: true,
+            token: now,
+            started: now,
+            frames: vec![],
+            complete: false,
+        }
+    }
+    fn motion(&mut self, x: i32, width: i32) {
+        if (x - *self.anchor.get_or_insert(x)).abs() < if self.cursor.is_none() { 5 } else { 2 } {
+            return;
+        }
+        self.anchor = Some(x);
+        self.cursor = Some(x as f64 / (width - 1).max(1) as f64);
+        self.pending = true;
+        wake_preview();
+    }
     fn frame(&self, elapsed: Duration) -> Option<&[u8]> {
         let n = self.frames.len() / FRAME_BYTES;
         if n == 0 {
             return None;
         }
-        let offset = ((elapsed.as_millis() / 125) as usize % n) * FRAME_BYTES;
+        let tick = elapsed.as_millis() as usize / FRAME_MS as usize;
+        let offset = if self.complete {
+            tick % n
+        } else {
+            tick.min(n - 1)
+        } * FRAME_BYTES;
         Some(&self.frames[offset..offset + FRAME_BYTES])
     }
 }
 static PREVIEW: Mutex<Option<Preview>> = Mutex::new(None);
-unsafe fn target_preview(h: HWND, id: i32) {
+unsafe fn target_preview(h: HWND, id: i32, mx: i32, my: i32) {
     let index = match (PAGE, id) {
         (2, 113) => state().lock().unwrap().active.map_or(-1, |i| i as i32),
         (2, 30000..=999999) => id - 30000,
         (10, 1000000..=1999999) => id - 1000000,
         _ => -1,
     };
-    let path = if index >= 0 && !DRAG && !blocked() {
+    let source = if index >= 0 && !DRAG && !blocked() {
         let s = state().lock().unwrap();
         s.d.jobs
             .get(index as usize)
-            .map(|j| thumbnail_source(j).to_owned())
+            .map(|j| (thumbnail_source(j).to_owned(), j.seconds))
     } else {
         None
     };
+    let area = HITS.with(|items| items.borrow().iter().find(|v| v.4 == id).copied());
+    let pos = area.and_then(|(x, y, r, _, _)| {
+        let (left, top, w, height) = if LIST {
+            (x + 6, y + 4, 66, 37)
+        } else {
+            (x + 7, y + 7, r - x - 14, 130)
+        };
+        (mx >= left && mx < left + w && my >= top && my < top + height).then_some((mx - left, w))
+    });
     let mut slot = PREVIEW.lock().unwrap();
-    if slot.as_ref().map(|p| &p.path) == path.as_ref() {
+    if slot.as_ref().map(|p| &p.path) == source.as_ref().map(|s| &s.0) {
+        if let (Some(p), Some((x, w))) = (slot.as_mut(), pos) {
+            p.motion(x, w)
+        }
         return;
     }
     KillTimer(h, PREVIEW_TIMER);
-    *slot = path.map(|path| {
-        SetTimer(h, PREVIEW_TIMER, 125, None);
-        Preview {
-            path,
-            since: Instant::now(),
-            requested: false,
-            frames: vec![],
-        }
+    *slot = source.map(|(path, seconds)| {
+        SetTimer(h, PREVIEW_TIMER, FRAME_MS as u32, None);
+        wake_preview();
+        Preview::new(path, seconds, pos.map(|v| v.0))
     });
     InvalidateRect(h, null(), 0);
 }
-fn preview_request() -> Option<(String, Instant)> {
+fn preview_request() -> Option<(String, Instant, Option<f64>, f64)> {
     let mut slot = PREVIEW.lock().unwrap();
     let p = slot.as_mut()?;
-    if p.requested || p.since.elapsed() < Duration::from_millis(270) {
+    if !p.pending
+        || p.token.elapsed() < Duration::from_millis(if p.cursor.is_some() { 145 } else { 75 })
+    {
         return None;
     }
-    p.requested = true;
-    Some((p.path.clone(), p.since))
+    p.pending = false;
+    p.token = Instant::now();
+    Some((p.path.clone(), p.token, p.cursor, p.seconds))
+}
+fn cancelled(token: Instant) -> bool {
+    if EXIT.load(SeqCst) || blocked() {
+        return true;
+    }
+    let slot = PREVIEW.lock().unwrap();
+    !slot.as_ref().is_some_and(|p| {
+        p.token == token
+            && !(p.pending
+                && token.elapsed() >= Duration::from_millis(145)
+                && (p.started >= token || token.elapsed() > Duration::from_millis(480)))
+    })
+}
+// Use a private child handle so a seek can never interrupt the conversion PID.
+fn run_preview(
+    mut cmd: Command,
+    token: Instant,
+    read: impl FnOnce(std::process::ChildStdout) + Send + 'static,
+) {
+    let Ok(mut child) = cmd
+        .creation_flags(CREATE_NO_WINDOW | IDLE_PRIORITY_CLASS)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+    else {
+        return;
+    };
+    let pipe = child.stdout.take().unwrap();
+    let reader = thread::spawn(move || read(pipe));
+    while !matches!(child.try_wait(), Ok(Some(_))) {
+        if cancelled(token) || token.elapsed() > Duration::from_secs(8) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        thread::sleep(Duration::from_millis(16));
+    }
+    let _ = reader.join();
+}
+fn seek_time(fraction: f64, seconds: f64) -> f64 {
+    (fraction.clamp(0., 1.) * (seconds - 0.12).max(0.)).max(0.)
+}
+static PREVIEW_WORKER: OnceLock<thread::Thread> = OnceLock::new();
+fn wake_preview() {
+    if let Some(worker) = PREVIEW_WORKER.get() {
+        worker.unpark();
+    }
+}
+pub fn previews() {
+    let _ = PREVIEW_WORKER.set(thread::current());
+    while !EXIT.load(SeqCst) {
+        let Some((path, token, cursor, mut seconds)) = preview_request() else {
+            let pending = PREVIEW.lock().unwrap().as_ref().is_some_and(|p| p.pending);
+            thread::park_timeout(Duration::from_millis(if pending { 20 } else { 1000 }));
+            continue;
+        };
+        if cancelled(token) {
+            continue;
+        }
+        if cursor.is_some() && seconds <= 0. {
+            let mut cmd = Command::new(exe(1));
+            cmd.args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "csv=p=0",
+                &path,
+            ]);
+            run_preview(cmd, token, move |pipe| {
+                let mut value = String::new();
+                let _ = pipe.take(128).read_to_string(&mut value);
+                if let Some(p) = PREVIEW
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .filter(|p| p.token == token)
+                {
+                    p.seconds = value.trim().parse().unwrap_or(0.);
+                }
+            });
+            if cancelled(token) {
+                continue;
+            }
+            seconds = PREVIEW.lock().unwrap().as_ref().map_or(0., |p| p.seconds);
+        }
+        let pos = seek_time(cursor.unwrap_or(0.), seconds);
+        let mut cmd = Command::new(exe(0));
+        cmd.args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-threads",
+            "1",
+            "-filter_threads",
+            "1",
+            "-ss",
+            &format!("{pos:.3}"),
+            "-i",
+            &path,
+            "-an",
+            "-sn",
+            "-frames:v",
+            &FRAME_COUNT.to_string(),
+            "-vf",
+            "fps=20,scale=256:144:force_original_aspect_ratio=increase,crop=256:144,format=bgr24",
+            "-threads",
+            "1",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ]);
+        run_preview(cmd, token, move |mut pipe| {
+            let mut frame = vec![0; FRAME_BYTES];
+            for i in 0..FRAME_COUNT {
+                if pipe.read_exact(&mut frame).is_err() {
+                    break;
+                }
+                let mut slot = PREVIEW.lock().unwrap();
+                let Some(p) = slot.as_mut().filter(|p| p.token == token) else {
+                    break;
+                };
+                if i == 0 {
+                    p.frames.clear();
+                    p.started = Instant::now();
+                    p.complete = false;
+                }
+                p.frames.extend_from_slice(&frame);
+            }
+        });
+        if let Some(p) = PREVIEW
+            .lock()
+            .unwrap()
+            .as_mut()
+            .filter(|p| p.token == token)
+        {
+            p.complete = true;
+        }
+    }
 }
 #[test]
-fn preview_loops_complete_frames() {
-    let mut p = Preview {
-        path: String::new(),
-        since: Instant::now(),
-        requested: true,
-        frames: vec![0; FRAME_BYTES - 1],
-    };
-    assert!(p.frame(Duration::ZERO).is_none());
-    p.frames.resize(FRAME_BYTES * 2 + 1, 1);
-    for (ms, value) in [(0, 0), (124, 0), (125, 1), (250, 0)] {
-        assert_eq!(p.frame(Duration::from_millis(ms)).unwrap()[0], value);
-    }
+fn preview_scrubbing() {
+    let mut p = Preview::new(String::new(), 60., Some(20));
+    p.motion(22, 101);
+    assert_eq!(p.cursor, None);
+    p.motion(50, 101);
+    assert_eq!(p.cursor, Some(0.5));
+    p.motion(0, 101);
+    assert_eq!(p.cursor, Some(0.));
+    assert_eq!(seek_time(1., 60.), 59.88);
+    p.frames = vec![0; FRAME_BYTES];
+    p.frames.resize(2 * FRAME_BYTES, 1);
+    assert_eq!(p.frame(Duration::from_millis(100)).unwrap()[0], 1);
+    p.complete = true;
+    assert_eq!(p.frame(Duration::from_millis(100)).unwrap()[0], 0);
 }
 pub fn fetch() {
     while !EXIT.load(SeqCst) {
@@ -216,17 +419,12 @@ pub fn fetch() {
         if blocked() {
             continue;
         }
-        let preview = preview_request();
-        let item = if let Some((path, _)) = &preview {
-            Some((String::new(), path.clone(), 0))
-        } else {
+        let item = {
             let mut t = cache().lock().unwrap();
             t.wanted.pop()
         };
         let Some((k, p, sec)) = item else { continue };
-        let pos = if preview.is_some() {
-            "0".to_owned()
-        } else if sec == 0 {
+        let pos = if sec == 0 {
             "0.2".to_owned()
         } else {
             sec.to_string()
@@ -251,8 +449,10 @@ pub fn fetch() {
                 &p,
                 "-an",
                 "-sn",
-                "-frames:v",if preview.is_some(){"24"}else{"1"},"-vf",
-if preview.is_some(){"fps=8,scale=256:144:force_original_aspect_ratio=increase,crop=256:144,format=bgr24"}else if large {
+                "-frames:v",
+                "1",
+                "-vf",
+                if large {
                     "scale=960:540:force_original_aspect_ratio=increase,crop=960:540,format=bgr24"
                 } else {
                     "scale=384:216:force_original_aspect_ratio=increase,crop=384:216,format=bgr24"
@@ -266,14 +466,9 @@ if preview.is_some(){"fps=8,scale=256:144:force_original_aspect_ratio=increase,c
         let mut pixels = vec![];
         if let Ok(mut child) = cmd.spawn() {
             let pipe = child.stdout.take().unwrap();
-            let limit = if preview.is_some() {
-                24 * FRAME_BYTES + 1
-            } else {
-                960 * 540 * 3 + 1
-            };
             let read = thread::spawn(move || {
                 let mut v = vec![];
-                let _ = pipe.take(limit as u64).read_to_end(&mut v);
+                let _ = pipe.take(960 * 540 * 3 + 1).read_to_end(&mut v);
                 v
             });
             let start = Instant::now();
@@ -281,10 +476,7 @@ if preview.is_some(){"fps=8,scale=256:144:force_original_aspect_ratio=increase,c
                 if child.try_wait().ok().flatten().is_some() {
                     break;
                 }
-                let stale = preview.as_ref().is_some_and(|(_, token)| {
-                    PREVIEW.lock().unwrap().as_ref().map(|p| p.since) != Some(*token)
-                });
-                if stale || blocked() || EXIT.load(SeqCst) || start.elapsed().as_secs() > 6 {
+                if blocked() || EXIT.load(SeqCst) || start.elapsed().as_secs() > 6 {
                     let _ = child.kill();
                     let _ = child.wait();
                     break;
@@ -294,18 +486,6 @@ if preview.is_some(){"fps=8,scale=256:144:force_original_aspect_ratio=increase,c
             pixels = read.join().unwrap_or_default();
         }
         if blocked() {
-            continue;
-        }
-        if let Some((_, token)) = preview {
-            if let Some(p) = PREVIEW
-                .lock()
-                .unwrap()
-                .as_mut()
-                .filter(|p| p.since == token)
-            {
-                p.frames = pixels;
-                p.since = Instant::now();
-            }
             continue;
         }
         let mut t = cache().lock().unwrap();
@@ -336,10 +516,10 @@ pub unsafe fn picture(c: &Canvas, j: &Job, x: i32, y: i32, width: i32, height: i
             .position(|(k, v)| k.starts_with(&j.key) && !v.is_empty())
     });
     let slot = PREVIEW.lock().unwrap();
-    let frame = slot
+    let active = slot
         .as_ref()
-        .filter(|p| matches!(PAGE, 2 | 10) && p.path == thumbnail_source(j))
-        .and_then(|p| p.frame(p.since.elapsed()));
+        .filter(|p| matches!(PAGE, 2 | 10) && p.path == thumbnail_source(j));
+    let frame = active.and_then(|p| p.frame(p.started.elapsed()));
     if let Some(pixels) = frame.or_else(|| cached.map(|i| t.images[i].1.as_slice())) {
         let (iw, ih) = if frame.is_some() {
             (256, 144)
@@ -378,6 +558,25 @@ pub unsafe fn picture(c: &Canvas, j: &Job, x: i32, y: i32, width: i32, height: i
             );
             RestoreDC(c.dc, saved);
             DeleteObject(reg);
+            if let Some(p) = active {
+                if let Some(f) = p.cursor {
+                    let mark = (f * (width - 8) as f64).round() as i32;
+                    c.rect(x + 4, y + height - 6, width - 8, 3, 0x142335, 2);
+                    c.rect(x + 4, y + height - 6, mark.max(1), 3, MINT, 2);
+                    if width > 120 && p.seconds > 0. {
+                        c.rect(x + width - 63, y + height - 35, 56, 24, 0x142335, 7);
+                        c.text(
+                            x + width - 58,
+                            y + height - 33,
+                            50,
+                            12,
+                            FG,
+                            &stamp(seek_time(f, p.seconds)),
+                            true,
+                        );
+                    }
+                }
+            }
             return;
         }
     }
@@ -669,7 +868,7 @@ pub unsafe fn begin_hover(h: HWND) {
     });
 }
 pub unsafe fn clear_hover(h: HWND) {
-    target_preview(h, -1);
+    target_preview(h, -1, 0, 0);
     KillTimer(h, HOVER_TIMER);
     HOVER = -1;
     MOTION.with(|m| *m.borrow_mut() = HoverMotion::default());
@@ -700,7 +899,7 @@ pub unsafe fn lift(c: &Canvas, h: HWND) {
     } else {
         -1
     };
-    target_preview(h, HOVER);
+    target_preview(h, HOVER, pt.x, pt.y);
     let next = if matches!(HOVER, -1 | 87 | 119 | 133) {
         None
     } else {
@@ -727,7 +926,7 @@ pub unsafe fn lift(c: &Canvas, h: HWND) {
     LEVELS.with(|items| {
         for &(id, value) in items.borrow().iter() {
             if value <= 0.
-                || matches!(id, 0..=9 | 118 | 140 | 143..=145)
+                || matches!(id, 0..=9 | 118 | 140 | 143..=145 | 148)
                 || BUTTONS.with(|b| b.borrow().contains(&id))
             {
                 continue;

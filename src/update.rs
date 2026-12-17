@@ -10,11 +10,27 @@ pub fn auto() -> bool {
 pub fn toggle() -> R<()> {
     let p = home().join("updates-off");
     if p.exists() {
-        fs::remove_file(p)?
+        reset_prompts(&home())?;
+        check(false);
     } else {
         fs::write(p, b"off")?
     }
     Ok(())
+}
+fn reset_prompts(dir:&std::path::Path)->R<()>{
+ let skipped=dir.join("dismissed-release");
+ if skipped.exists(){fs::remove_file(skipped)?;}
+ fs::remove_file(dir.join("updates-off"))?;
+ Ok(())
+}
+#[test]
+fn restore_notifications(){
+ let dir=std::env::temp_dir().join(format!("bitwise-notify-{}-{}",std::process::id(),now()));
+ fs::create_dir(&dir).unwrap();
+ fs::write(dir.join("updates-off"),b"off").unwrap();
+ fs::write(dir.join("dismissed-release"),b"v2").unwrap();
+ reset_prompts(&dir).unwrap();
+ fs::remove_dir(dir).unwrap();
 }
 struct Http(*mut std::ffi::c_void);
 impl Drop for Http {
@@ -144,7 +160,67 @@ pub fn valid(tag: &str, bin: &[u8], sig: &[u8]) -> bool {
         ok
     }
 }
-pub fn latest(test: bool) -> R<String> {
+struct Offer{tag:String,never:bool}
+static OFFER:Mutex<Option<Offer>>=Mutex::new(None);
+static VISIBLE:AtomicBool=AtomicBool::new(false);
+pub fn visible()->bool{VISIBLE.load(SeqCst)}
+fn should_prompt(force:bool,enabled:bool,tag:&str,dismissed:&str)->bool{
+ force || (enabled && tag!=dismissed)
+}
+#[test]
+fn dismissal_scope(){
+ assert!(!should_prompt(false,true,"v2","v2"));
+ assert!(should_prompt(false,true,"v3","v2"));
+ assert!(!should_prompt(false,false,"v3","v2"));
+ assert!(should_prompt(true,false,"v2","v2"));
+}
+pub unsafe fn prompt(c:&Canvas,v:View){
+ let offer=OFFER.lock().unwrap();
+ let Some(o)=offer.as_ref()else{return};
+ if !EDIT.is_null()||library::PLAYING.load(SeqCst)||live::DRAG{return}
+ VISIBLE.store(true,SeqCst);
+ HITS.with(|m|m.borrow_mut().clear());
+ let x=355+v.extra/2;
+ let y=210+v.tall/2;
+ c.rect(x-3,y-3,546,276,0x0d1926,22);
+ c.rect(x,y,540,270,PANEL,20);
+ c.text(x+26,y+21,476,13,MINT,"SOFTWARE UPDATE",true);
+ c.text(x+26,y+48,490,23,FG,&format!("BitWise Video {} is available",o.tag),true);
+ c.text(x+26,y+92,488,15,FG,"Install the signed update after the current job finishes.",false);
+ c.text(x+26,y+115,488,14,DIM,"BitWise will restart and resume your queue.",false);
+ c.rect(x+27,y+159,20,20,if o.never{MINT}else{LINE},5);
+ if o.never{c.text(x+30,y+157,20,15,0x102030,"✓",true);}
+ c.text(x+57,y+155,280,16,live::blend(FG,MINT,live::amount(148)),"Never show again",false);
+ hit(x+24,y+150,200,36,148);
+ c.button(x+235,y+207,128,"Dismiss",false,147);
+ c.button(x+376,y+207,138,"Update",true,146);
+}
+pub fn respond(id:i32)->R<()>{
+ let mut slot=OFFER.lock().unwrap();
+ let Some(o)=slot.as_mut()else{return Ok(())};
+ if id==148{o.never=!o.never;return Ok(())}
+ if o.never{fs::write(home().join("updates-off"),b"off")?;}
+ if id==147{fs::write(home().join("dismissed-release"),&o.tag)?;}
+ let tag=slot.take().unwrap().tag;
+ VISIBLE.store(false,SeqCst);
+ HITS.with(|m|m.borrow_mut().clear());
+ if id==147{*MSG.lock().unwrap()=format!("{tag} dismissed. Check manually to update anytime.");}
+ else{
+ BUSY.store(true,SeqCst);
+ *MSG.lock().unwrap()=format!("Downloading and verifying {tag}…");
+ thread::spawn(move||{
+ let result=download(&tag,false);
+ let failed=result.is_err();
+ let text=result.unwrap_or_else(|e|format!("Update failed: {e}"));
+ *MSG.lock().unwrap()=text.clone();
+ BUSY.store(false,SeqCst);
+ if failed{unsafe{msg(null_mut(),&text,false);}}
+ });
+ }
+ Ok(())
+}
+pub fn latest(test:bool)->R<String>{discover(test,false)}
+fn discover(test:bool,force:bool)->R<String>{
     let data: Value = serde_json::from_slice(&get(
         "api.github.com",
         "/repos/PlasticBuild/BitWise-Video/releases/latest",
@@ -159,6 +235,17 @@ pub fn latest(test: bool) -> R<String> {
     if !test && !new {
         return Ok("You have the latest stable version.".into());
     }
+if !test{
+ let skipped=fs::read_to_string(home().join("dismissed-release")).unwrap_or_default();
+ if should_prompt(force,auto(),tag,&skipped){
+ *OFFER.lock().unwrap()=Some(Offer{tag:tag.into(),never:false});
+ return Ok(format!("{tag} is available."));
+ }
+ return Ok(format!("{tag} was dismissed."));
+}
+download(tag,true)
+}
+fn download(tag:&str,test:bool)->R<String>{
     let url = format!("/PlasticBuild/BitWise-Video/releases/download/{tag}/BitWiseVideo.exe");
     let sig = get("github.com", &format!("{url}.sig"), 384)?;
     let bin = get("github.com", &url, 16 * 1024 * 1024)?;
@@ -172,12 +259,12 @@ pub fn latest(test: bool) -> R<String> {
     Ok(format!("{tag} verified. Installing between jobs."))
 }
 pub fn check(force: bool) {
-    if BUSY.swap(true, SeqCst) {
+    if OFFER.lock().unwrap().is_some() || PENDING.lock().unwrap().is_some() || BUSY.swap(true, SeqCst) {
         return;
     }
     *MSG.lock().unwrap() = "Checking GitHub Releases…".into();
     thread::spawn(move || {
-        let text = match latest(false) {
+        let text = match discover(false,force) {
             Ok(t) => {
                 let _ = fs::write(home().join("last-update-check"), now().to_string());
                 t
@@ -186,7 +273,7 @@ pub fn check(force: bool) {
         };
         *MSG.lock().unwrap() = text.clone();
         BUSY.store(false, SeqCst);
-        if force && PENDING.lock().unwrap().is_none() {
+        if force && OFFER.lock().unwrap().is_none() && PENDING.lock().unwrap().is_none() {
             unsafe {
                 msg(null_mut(), &text, false);
             }
@@ -319,7 +406,7 @@ pub unsafe fn draw(c: &Canvas) {
         740,
         14,
         DIM,
-        "Checks GitHub for signed releases. Updates install between jobs and restart the app.",
+        "Get notified about new releases. Approved updates install between jobs.",
         false,
     );
     c.button(
@@ -339,9 +426,9 @@ pub unsafe fn draw(c: &Canvas) {
         395,
         196,
         if auto() {
-            "Auto updates: On"
+            "Update prompts: On"
         } else {
-            "Auto updates: Off"
+            "Update prompts: Off"
         },
         false,
         122,

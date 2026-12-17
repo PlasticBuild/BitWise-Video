@@ -2377,7 +2377,7 @@ unsafe fn paint(h: HWND) {
             c.text(255, y + 34, 750, 17, MINT, val, true);
             hit(238, y, 787, 78, 40 + i as i32)
         }
-        c.text(239,483,788,15,FG,"Also pauses on battery and in fullscreen apps. Minimize to keep monitoring in the tray.",false);
+        c.text(239,483,788,15,FG,"Also pauses on battery and in fullscreen apps. Close or minimize to keep monitoring in the tray.",false);
         c.button(239, 536, 195, "Open local data", false, 45);
         c.button(450, 536, 190, "Windows startup", false, 125);
     } else {
@@ -2710,6 +2710,7 @@ unsafe fn paint(h: HWND) {
         hit(sx + 6, y, sw - 12, 42, id);
     }
     hit(sx + 6, sy + 12, sw - 12, 58, 143);
+    update::prompt(&c, v);
     live::lift(&c, h);
     if let Some((bg, snapshot, prev, start, width)) = backdrop {
         let saved = SaveDC(mem);
@@ -3163,6 +3164,7 @@ unsafe fn click(h: HWND, id: i32) -> R<()> {
             SetTimer(h, 1, 500, None);
         }
         121..=127 => update::click(id)?,
+        146..=148 => update::respond(id)?,
         140 => {
             cancel_hover(h);
             if PEEK.load(SeqCst) {
@@ -3606,6 +3608,15 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
                 .clamp(0, live::MAX);
             InvalidateRect(h, null(), 0);
         }
+        WM_KEYDOWN if update::visible() => {
+            if a == 27 {
+                if let Err(e) = update::respond(147) {
+                    msg(h, &e.to_string(), false);
+                }
+                InvalidateRect(h, null(), 0);
+            }
+        }
+        WM_MOUSEWHEEL if update::visible() => {}
         WM_KEYDOWN if a == 0x78 || (a == 27 && PEEK.load(SeqCst)) => {
             if b & (1 << 30) == 0 {
                 if PEEK.load(SeqCst) {
@@ -3761,25 +3772,51 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
             InvalidateRect(h, null(), 0);
         }
         x if x == WM_APP + 8 => {
-            if b as u32 == WM_LBUTTONUP || b as u32 == WM_RBUTTONUP {
+            let action = match b as u32 {
+                WM_LBUTTONUP => 1,
+                WM_RBUTTONUP => {
+                    let menu = CreatePopupMenu();
+                    AppendMenuW(menu, MF_STRING, 1, w("Open BitWise Video").as_ptr());
+                    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                    AppendMenuW(menu, MF_STRING, 2, w("Exit BitWise Video").as_ptr());
+                    let mut pt: POINT = zeroed();
+                    GetCursorPos(&mut pt);
+                    SetForegroundWindow(h);
+                    let choice = TrackPopupMenu(
+                        menu,
+                        TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                        pt.x,
+                        pt.y,
+                        0,
+                        h,
+                        null(),
+                    );
+                    DestroyMenu(menu);
+                    PostMessageW(h, WM_NULL, 0, 0);
+                    choice
+                }
+                _ => 0,
+            };
+            if action == 1 {
                 ShowWindow(h, SW_RESTORE);
                 SetForegroundWindow(h);
             }
-        }
-        WM_CLOSE => {
-            let busy = state().lock().unwrap().active.is_some() || studio::TASK.load(SeqCst);
-            if !busy
-                || msg(
-                    h,
-                    "Stop the active job and exit? Minimize instead to continue in the tray.",
-                    true,
-                )
-            {
-                EXIT.store(true, SeqCst);
-                if !busy {
-                    DestroyWindow(h);
+            if action == 2 {
+                let busy = state().lock().unwrap().active.is_some() || studio::TASK.load(SeqCst);
+                if busy {
+                    ShowWindow(h, SW_RESTORE);
+                    SetForegroundWindow(h);
+                }
+                if !busy || msg(h, "Stop the active job and exit BitWise Video?", true) {
+                    EXIT.store(true, SeqCst);
+                    if !busy {
+                        DestroyWindow(h);
+                    }
                 }
             }
+        }
+        WM_CLOSE => {
+            ShowWindow(h, SW_MINIMIZE);
         }
         WM_DESTROY => {
             live::clear_hover(h);
@@ -3863,6 +3900,7 @@ unsafe fn ui() {
     }
     SetTimer(h, 1, if PAGE == 1 { 500 } else { 1500 }, None);
     thread::spawn(live::fetch);
+    thread::spawn(live::previews);
     update::schedule();
     if !std::env::args().any(|x| x == "--tray" || x == "--updated") {
         ShowWindow(h, SW_SHOW);
