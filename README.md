@@ -38,14 +38,18 @@ For example, 100 one-minute clips averaging 20 Mbps take up about **15 GB**. If 
 
 **Find the clip again.** Library shows completed video exports with filenames, thumbnails and durations. Select one to play, pause, mute or seek. The library points to the output files without making another copy. Moving a file breaks its saved link.
 
-![Library grid with six illustrated video thumbnails, names, lengths and file sizes](docs/library.png)
+![Library grid with illustrated video thumbnails, names, lengths and file sizes](docs/library.png)
 
 ## Setup
 
-1. Download the **Windows ZIP** from [Releases](https://github.com/PlasticBuild/BitWise-Video/releases/latest), extract it and review the installer. In PowerShell, run `.\Install.ps1` from the extracted directory. Use `.\Install.ps1 -EnableStartup` to start in the tray at sign-in. Desktop and Start menu shortcuts are created for the current user.
-2. **Supply the media tools separately.** Create `%LOCALAPPDATA%\Programs\BitWise Video\tools` and place `ffmpeg.exe`, `ffprobe.exe` and a VMAF-enabled FFmpeg executable named `vmaf.exe` there. If your FFmpeg build includes the libvmaf filter, you can copy that executable under the second name. See [Reinstall and build](#reinstall-and-build) for encoder requirements and fallback locations.
-3. **Optional playback.** Install 64-bit VLC 3 in its default Windows folder for the embedded player. Conversion works without VLC.
-4. Open BitWise Video. Begin with **Keep original**. No account is required. Automatic GitHub update checks can be disabled in About. The built-in updater verifies release signatures. Windows Authenticode signing is separate and isn't included.
+1. [Download BitWiseVideoSetup.exe](https://github.com/PlasticBuild/BitWise-Video/releases/latest/download/BitWiseVideoSetup.exe) on Windows 10 or 11 x64. Run it and confirm installation for your account. No administrator access is required. The executable does not carry a Windows Authenticode signature.
+2. Setup checks common locations and PATH for compatible tools. If needed, it downloads [FFmpeg with VMAF](https://github.com/GyanD/codexffmpeg/releases/tag/9.1) and [VLC 3 x64](https://download.videolan.org/pub/videolan/vlc/3.0.23/win64/) over HTTPS, checks SHA-256 and extracts private copies alongside BitWise. Allow up to 185 MB of downloads. Setup uses Windows curl and tar. Your system player and file associations stay unchanged.
+3. Launch from Setup, the Desktop or the Start menu. Start with **Keep original**. No account is required. Disable automatic GitHub checks in About if desired. App updates replace the executable only. Run the latest installer to refresh the private tools.
+4. The Windows ZIP is a manual alternative. It includes the legacy PowerShell installer and requires separately supplied media tools.
+
+**Resize the workspace.** Use « to collapse the sidebar and » to expand it. The queue and Library show more columns and rows when space allows.
+
+**Standardize a folder.** Open Library, choose the folder and select Recompress. Select AV1 or H.265 to queue only videos encoded with the other codec. NVENC HEVC counts as H.265. Originals stay in place. The app skips existing destinations and applies its quality and minimum savings checks. Some clips may have no smaller acceptable export.
 
 **Changing a preset during conversion restarts the active encode** if it hasn't begun committing the output. The footer preset also updates queued videos and new manual jobs. Folder rules have independent presets for incoming files.
 
@@ -53,7 +57,7 @@ For example, 100 one-minute clips averaging 20 Mbps take up about **15 GB**. If 
 ## Interface
 
 - **Convert → Live** shows a sampled source image, frame number, encoder throughput, media time, speed, estimated encoding time remaining, bytes written and progress. Analysis and verification are separate stages. A completed encode still has to pass verification before replacement.
-- **Job queue** displays actual video thumbnails loaded on demand. Select Grid for three columns or List for compact rows. Scroll using the mouse wheel, trackpad or scrollbar. Home, End, Page Up and Page Down also work. Select the running job for live details.
+- **Job queue** displays actual video thumbnails loaded on demand. Select Grid for responsive columns or List for compact rows. Scroll using the mouse wheel, trackpad or scrollbar. Home, End, Page Up and Page Down also work. Select the running job for live details.
 - **Overview** shows cumulative source and output sizes. It includes successful exports, even when copies are kept. Hover over the chart to compare the same number of videos.
 - **About** opens the latest release, source and Windows Startup Apps. Enable login launch with Install.ps1 -EnableStartup or add a shortcut with the --tray argument to shell:startup. Use Windows Settings → Apps → Startup to disable it.
 
@@ -107,7 +111,7 @@ Install.ps1 copies the program, icon and guide into the current user's Programs 
 
 Fallback locations are ffmpeg.exe and ffprobe.exe under C:\Program Files\Lian-Li\L-Connect 3\x64 and FFmpeg with VMAF under C:\Program Files\File Converter. Updates to those programs may affect BitWise. For a portable setup supply trusted ffmpeg.exe, ffprobe.exe and a VMAF-enabled FFmpeg named vmaf.exe under tools beside the installed executable. Encoding needs libsvtav1, libx265, libopus, AAC and optionally hevc_nvenc. No third-party media binaries are redistributed.
 
-Build with stable Rust on Windows x64 using cargo build --release --locked. Run cargo test --locked for unit tests including a disposable text-file recycling test. With the UI closed, BitWiseVideo.exe --check runs synthetic conversions and a benchmark, writing check.txt under the data folder. The test can defer for game or resource protection. It uses deliberately permissive quality thresholds to test code paths. These are not recommended library settings.
+Build with stable Rust on Windows x64 using `cargo build --release --locked`. Copy the compiled BitWiseVideo.exe beside Cargo.toml, then build the installer using `cargo build --manifest-path setup/Cargo.toml --release --locked`. The installer embeds the executable, icon and guide. Run cargo test --locked for unit tests including a disposable text-file recycling test. With the UI closed, BitWiseVideo.exe --check runs synthetic conversions and a benchmark, writing check.txt under the data folder. The test can defer for game or resource protection. It uses deliberately permissive quality thresholds to test code paths. These are not recommended library settings.
 
 
 

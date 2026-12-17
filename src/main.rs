@@ -174,6 +174,8 @@ struct Job {
     elapsed: u64,
     watched: bool,
     #[serde(default)]
+    recompress: bool,
+    #[serde(default)]
     audio_delta: i64,
     #[serde(default)]
     predicted: u64,
@@ -210,6 +212,8 @@ struct Data {
     hardware: String,
     #[serde(default)]
     list_view: bool,
+    #[serde(default)]
+    collapsed: bool,
 }
 #[derive(Default)]
 struct State {
@@ -280,8 +284,21 @@ extern "system" {
     fn NtSuspendProcess(h: HANDLE) -> i32;
     fn NtResumeProcess(h: HANDLE) -> i32;
 }
+fn media_path(i: usize) -> Option<PathBuf> {
+    let path = std::env::current_exe()
+        .ok()?
+        .with_file_name("media-paths.txt");
+    let dir = PathBuf::from(fs::read_to_string(path).ok()?.lines().nth(i)?);
+    dir.is_absolute().then_some(dir)
+}
 fn exe(i: u8) -> PathBuf {
     let n = ["ffmpeg.exe", "ffprobe.exe", "vmaf.exe"][i as usize];
+    if let Some(dir) = media_path(0) {
+        let file = dir.join(if i == 2 { "ffmpeg.exe" } else { n });
+        if file.is_file() {
+            return file;
+        }
+    }
     let p = std::env::current_exe()
         .unwrap()
         .with_file_name("tools")
@@ -565,6 +582,12 @@ fn attempt(j: &mut Job) -> R<()> {
     stage("Reading tracks");
     let m = probe(p, false)?;
     let v = video(&m)?;
+    if j.recompress {
+        let current = v["codec_name"].as_str().unwrap_or("");
+        if o.recycle || !matches!((current, o.codec), ("hevc", 1) | ("av1", 2)) {
+            return Err("Already matching or unexpected video format".into());
+        }
+    }
     j.seconds = duration(&m)?;
     let streams = m["streams"].as_array().unwrap();
     let pix = v["pix_fmt"].as_str().unwrap_or("");
@@ -1707,29 +1730,57 @@ fn profile(o: &Opt) -> String {
 fn done(j: &Job) -> bool {
     matches!(j.status.as_str(), "Saved" | "Replaced")
 }
+static COLLAPSED: AtomicBool = AtomicBool::new(false);
 #[derive(Clone, Copy)]
 struct View {
     w: i32,
     h: i32,
     x: i32,
     y: i32,
+    extra: i32,
+    tall: i32,
+    left: i32,
+    top: i32,
+    side: i32,
+    full_height: i32,
 }
 impl View {
-    fn fit(width: i32, height: i32) -> Self {
-        let scale = (width as f64 / 1060.).min(height as f64 / 690.);
-        let w = ((1060. * scale).round() as i32).max(1);
-        let h = ((690. * scale).round() as i32).max(1);
+    fn fit(width: i32, height: i32, dpi: u32, collapsed: bool, fluid: bool) -> Self {
+        let side = if collapsed { 58 } else { 205 };
+        let base = 855 + side;
+        let scale = (width as f64 / base as f64)
+            .min(height as f64 / 690.)
+            .min(dpi as f64 / 96.)
+            .max(0.01);
+        let w = (1060. * scale).round() as i32;
+        let h = (690. * scale).round() as i32;
+        let spare = (width * 1060 / w - base).max(0);
+        let vertical = (height * 690 / h - 690).max(0);
+        let left = 205 - side - if fluid { 0 } else { spare / 2 };
+        let top = if fluid { 0 } else { -vertical / 2 };
         Self {
             w,
             h,
-            x: (width - w) / 2,
-            y: (height - h) / 2,
+            x: -left * w / 1060,
+            y: -top * h / 690,
+            left,
+            top,
+            side,
+            full_height: 690 + vertical,
+            extra: if fluid { spare } else { 0 },
+            tall: if fluid { vertical } else { 0 },
         }
     }
     unsafe fn window(hwnd: HWND) -> Self {
         let mut r = zeroed();
         GetClientRect(hwnd, &mut r);
-        Self::fit(r.right, r.bottom)
+        Self::fit(
+            r.right,
+            r.bottom,
+            GetDpiForWindow(hwnd).max(96),
+            COLLAPSED.load(SeqCst),
+            matches!(PAGE, 0 | 2 | 10) || (PAGE == 1 && !live::SETTINGS),
+        )
     }
     fn local(self, x: i32, y: i32) -> (i32, i32) {
         (
@@ -1743,16 +1794,20 @@ fn scaled_input() {
     for (w, h) in [
         (820, 540),
         (1060, 690),
-        (1920, 1080),
+        (3840, 2054),
         (900, 1200),
         (3440, 1440),
     ] {
-        let v = View::fit(w, h);
-        assert!(v.x >= 0 && v.y >= 0 && v.w <= w && v.h <= h);
-        assert_eq!(v.local(v.x, v.y), (0, 0));
-        assert_eq!(v.local(v.x + v.w, v.y + v.h), (1060, 690));
-        let (x, y) = v.local(w / 2, h / 2);
-        assert!((x - 530).abs() <= 1 && (y - 345).abs() <= 1);
+        for compact in [false, true] {
+            for fluid in [false, true] {
+                let v = View::fit(w, h, 144, compact, fluid);
+                let (l, t) = v.local(0, 0);
+                let (r, b) = v.local(w, h);
+                assert!((l - v.left).abs() <= 1 && (t - v.top).abs() <= 1);
+                assert!(r >= 1025 + v.extra && b >= 675 + v.tall);
+                assert!(v.w <= 1590);
+            }
+        }
     }
 }
 static mut EDIT_FONT: HFONT = null_mut();
@@ -1802,21 +1857,11 @@ unsafe fn paint(h: HWND) {
     let mut client: RECT = zeroed();
     GetClientRect(h, &mut client);
     let (cw, ch) = (client.right.max(1), client.bottom.max(1));
-    let v = View::fit(cw, ch);
+    let v = View::window(h);
     let bmp = CreateCompatibleBitmap(dc, cw, ch);
     let old = SelectObject(mem, bmp);
     let saved = SaveDC(mem);
     live::gradient(mem, 0, 0, cw, ch, 0x152e40, 0x101320, true);
-    live::gradient(
-        mem,
-        0,
-        0,
-        v.x + 205 * v.w / 1060,
-        ch,
-        0x152539,
-        0x0c1422,
-        true,
-    );
     SetMapMode(mem, MM_ANISOTROPIC);
     SetWindowExtEx(mem, 1060, 690, null_mut());
     SetViewportExtEx(mem, v.w, v.h, null_mut());
@@ -1827,38 +1872,101 @@ unsafe fn paint(h: HWND) {
     let d = &s.d;
     let o = &d.opt;
     live::clear_requests();
-    live::gradient(c.dc, 0, 0, 1060, 690, 0x0b242b, 0x161731, false);
-    live::gradient(c.dc, 205, 0, 855, 375, 0x152e40, 0x101b29, true);
-    live::gradient(c.dc, 205, 375, 855, 315, 0x101b29, 0x101320, true);
-    live::gradient(c.dc, 0, 0, 205, 690, 0x152539, 0x0c1422, true);
-    c.rect(204, 0, 1, 690, 0x314154, 0);
-    for i in 0..3 {
-        c.rect(25 + i * 9, 36 - i * 6, 6, 12 + i * 12, MINT, 5)
-    }
-    c.text(61, 20, 140, 23, FG, "BitWise", true);
-    c.text(62, 48, 130, 11, MINT, "V I D E O", true);
     let pending = d.jobs.iter().filter(|j| j.status == "Queued").count();
-    for (i, t) in TABS.iter().enumerate() {
-        let y = 87 + i as i32 * 45;
-        let on = PAGE == i as i32;
-        if on {
-            c.rect(14, y, 177, 42, 0x1e393e, 14);
-            c.rect(14, y + 10, 3, 22, MINT, 3)
-        }
-        c.text(33, y + 8, 149, 16, if on { MINT } else { FG }, t, on);
-        hit(14, y, 177, 42, if i == 10 { 118 } else { i as i32 })
-    }
-    c.text(25, 590, 160, 12, DIM, "LOCAL PROCESSING", true);
-    c.text(25, 617, 160, 14, FG, &format!("{} waiting", pending), false);
-    c.text(
-        25,
-        642,
-        170,
-        12,
-        DIM,
-        concat!("BitWise Video   /   ", env!("CARGO_PKG_VERSION")),
-        false,
+    let (sx, sy, sw, sh) = (v.left, v.top, v.side, v.full_height);
+    let (dx, dy) = (v.extra, v.tall);
+    let small = sw < 100;
+    live::gradient(
+        c.dc,
+        sx - 2,
+        sy - 2,
+        sw + 2,
+        sh + 4,
+        0x152539,
+        0x0c1422,
+        true,
     );
+    c.rect(sx + sw - 1, sy, 1, sh, 0x314154, 0);
+    if !small {
+        for i in 0..3 {
+            c.rect(sx + 18 + i * 8, sy + 36 - i * 6, 5, 12 + i * 12, MINT, 5)
+        }
+        c.text(sx + 49, sy + 20, 110, 22, FG, "BitWise", true);
+        c.text(sx + 50, sy + 48, 104, 11, MINT, "V I D E O", true);
+        c.text(
+            sx + 20,
+            sy + sh - 99,
+            163,
+            12,
+            DIM,
+            "LOCAL PROCESSING",
+            true,
+        );
+        c.text(
+            sx + 20,
+            sy + sh - 73,
+            165,
+            14,
+            FG,
+            &format!("{} waiting", pending),
+            false,
+        );
+        c.text(
+            sx + 20,
+            sy + sh - 45,
+            170,
+            12,
+            DIM,
+            concat!("BitWise Video   /   ", env!("CARGO_PKG_VERSION")),
+            false,
+        );
+    }
+    let bx = sx + sw - 48;
+    c.rect(bx, sy + 24, 38, 38, LINE, 13);
+    c.text(
+        bx + 11,
+        sy + 27,
+        25,
+        20,
+        FG,
+        if small { "»" } else { "«" },
+        true,
+    );
+    hit(bx, sy + 24, 38, 38, 140);
+    for (i, title) in TABS.iter().enumerate() {
+        let y = sy + 87 + i as i32 * 45;
+        let on = PAGE == i as i32;
+        let id = if i == 10 { 118 } else { i as i32 };
+        if on || live::HOVER == id {
+            c.rect(sx + 6, y, sw - 12, 42, if on { 0x1e393e } else { LINE }, 14);
+        }
+        if on {
+            c.rect(sx + 6, y + 10, 3, 22, MINT, 3)
+        }
+        if small {
+            let icons = ["▥", "▶", "☷", "⊞", "↺", "◇", "⚙", "◐", "≡", "ⓘ", "▦"];
+            c.text(
+                sx + 18,
+                y + 5,
+                32,
+                20,
+                if on { MINT } else { FG },
+                icons[i],
+                false,
+            );
+        } else {
+            c.text(
+                sx + 24,
+                y + 8,
+                160,
+                16,
+                if on { MINT } else { FG },
+                title,
+                on,
+            );
+        }
+        hit(sx + 6, y, sw - 12, 42, id);
+    }
     c.text(238, 20, 580, 30, FG, TABS[PAGE as usize], true);
     c.text(
         239,
@@ -1873,42 +1981,42 @@ unsafe fn paint(h: HWND) {
             "Choose a preset per folder. Changes apply to new files only.",
             "Select an entry for verification results and comparison scores.",
             "Automatic pauses apply to manual and watched jobs.","Performance, recovery and library tools. Click a tile to change its setting or run a tool.","Original on the left, export on the right. Drag the divider to inspect the same frame.","Advanced controls apply to new jobs. Enter zero to disable a numeric override.","Version, software updates and Windows integration.",
-            if library::PLAYING.load(SeqCst){"Click the timeline to seek."}else{"Select a video to play it here. Videos stay in their existing folders."},
+            if library::PLAYING.load(SeqCst){"Click the timeline to seek."}else{"Browse by folder, play a clip or convert videos with a different codec."},
         ][PAGE as usize],
         false,
     );
     if PAGE == 1 {
-        c.button(790, 24, 99, "Live", !live::SETTINGS, 113);
-        c.button(899, 24, 127, "Settings", live::SETTINGS, 115);
+        c.button(790 + dx, 24, 99, "Live", !live::SETTINGS, 113);
+        c.button(899 + dx, 24, 127, "Settings", live::SETTINGS, 115);
     }
     if PAGE == 10 && library::PLAYING.load(SeqCst) {
-        library::draw(&c)
+        library::draw(&c, v)
     } else if PAGE == 2 || PAGE == 10 {
-        live::queue_page(&c, &s)
+        live::queue_page(&c, &s, v)
     } else if PAGE == 9 {
         update::draw(&c)
     } else if PAGE == 1 && !live::SETTINGS {
-        live::convert(&c, &s)
+        live::convert(&c, &s, v)
     } else if PAGE == 8 {
         studio::advanced(&c, d)
     } else if PAGE >= 6 {
         studio::draw(&c, d)
     } else if PAGE == 0 {
-        c.button(871, 23, 154, "+   New batch", true, 115);
+        c.button(871 + dx, 23, 154, "+   New batch", true, 115);
         live::chart(&c, h, d);
         c.text(
             240,
-            513,
+            513 + dy,
             789,
             13,
             DIM,
             "Logical file sizes. Originals kept on disk or in the Recycle Bin still occupy space.",
             false,
         );
-        c.button(238, 548, 163, "+   Add videos", true, 10);
-        c.button(415, 548, 170, "Analyze codecs", false, 12);
-        c.button(599, 548, 160, "Watch folders", false, 3);
-        c.button(773, 548, 156, "View history", false, 4);
+        c.button(238, 548 + dy, 163, "+   Add videos", true, 10);
+        c.button(415, 548 + dy, 170, "Analyze codecs", false, 12);
+        c.button(599, 548 + dy, 160, "Watch folders", false, 3);
+        c.button(773, 548 + dy, 156, "View history", false, 4);
     } else if PAGE == 1 {
         let labels = [
             "Preset",
@@ -2127,7 +2235,9 @@ unsafe fn paint(h: HWND) {
         c.button(360, 551, 94, "Next", false, 61);
         c.text(483, 558, 410, 14, DIM, &format!("{len} entries"), false);
     }
-    c.rect(238, 609, 787, 66, PANEL, 19);
+    let inset = 205 - v.left - v.side;
+    let (dx, dy) = (dx + inset, dy - v.top);
+    c.rect(238 - inset, 609 + dy, 787 + dx + inset, 66, PANEL, 19);
     let label = if !s.error.is_empty() {
         s.error.clone()
     } else if PAUSE.load(SeqCst) {
@@ -2139,11 +2249,19 @@ unsafe fn paint(h: HWND) {
     } else {
         "Ready   /   Game protection active".into()
     };
-    c.text(254, 615, 298, 15, MINT, &label, true);
     c.text(
-        254,
-        640,
-        298,
+        254 - inset,
+        615 + dy,
+        298 + dx + inset,
+        15,
+        MINT,
+        &label,
+        true,
+    );
+    c.text(
+        254 - inset,
+        640 + dy,
+        298 + dx + inset,
         13,
         DIM,
         &s.active.map(|i| name(&d.jobs[i].path)).unwrap_or(format!(
@@ -2153,17 +2271,17 @@ unsafe fn paint(h: HWND) {
         false,
     );
     c.button(
-        565,
-        623,
+        565 + dx,
+        623 + dy,
         228,
         &format!("Preset   {}", PROFILES[o.profile]),
         false,
         117,
     );
-    c.text(770, 628, 22, 15, FG, "▾", true);
+    c.text(770 + dx, 628 + dy, 22, 15, FG, "▾", true);
     c.button(
-        805,
-        623,
+        805 + dx,
+        623 + dy,
         105,
         if PAUSE.load(SeqCst) {
             "Resume"
@@ -2173,9 +2291,17 @@ unsafe fn paint(h: HWND) {
         false,
         50,
     );
-    c.button(921, 623, 91, "Skip", false, 51);
+    c.button(921 + dx, 623 + dy, 91, "Skip", false, 51);
     drop(s);
     live::lift(&c, h);
+    if small {
+        let idx = if live::HOVER == 118 { 10 } else { live::HOVER };
+        if (0..11).contains(&idx) {
+            let y = sy + 88 + idx * 45;
+            c.rect(sx + sw + 3, y, 165, 38, PANEL, 14);
+            c.text(sx + sw + 15, y + 6, 146, 15, FG, TABS[idx as usize], true);
+        }
+    }
     RestoreDC(mem, saved);
     if cfg!(debug_assertions) && std::env::args().any(|x| x == "--render") {
         SelectObject(mem, old);
@@ -2452,7 +2578,11 @@ unsafe fn choose_profile(
         );
     }
     let v = View::window(h);
-    let (x, y) = if footer { (566, 618) } else { (238, 185) };
+    let (x, y) = if footer {
+        (566 + v.extra + 205 - v.left - v.side, 618 + v.tall - v.top)
+    } else {
+        (238, 185)
+    };
     let mut p = POINT {
         x: v.x + x * v.w / 1060,
         y: v.y + y * v.h / 690,
@@ -2597,12 +2727,24 @@ unsafe fn click(h: HWND, id: i32) -> R<()> {
             SetTimer(h, 1, 500, None);
         }
         121..=127 => update::click(id)?,
+        140 => {
+            COLLAPSED.fetch_xor(true, SeqCst);
+            {
+                let mut s = state().lock().unwrap();
+                s.d.collapsed = COLLAPSED.load(SeqCst);
+                save(&mut s);
+            }
+            library::resize(h);
+        }
         130..=132 => {
             library::control(id, 0);
             if id == 130 {
                 SetTimer(h, 1, 500, None);
             }
         }
+        141 => library::select(None),
+        142 => library::recompress(h)?,
+        2_000_000.. => library::select(Some((id - 2_000_000) as usize)),
         1_000_000.. => {
             let path = {
                 let s = state().lock().unwrap();
@@ -2621,6 +2763,9 @@ unsafe fn click(h: HWND, id: i32) -> R<()> {
             let id = if id == 118 { 10 } else { id };
             if id == 1 {
                 live::SETTINGS = false
+            }
+            if id == 10 {
+                library::select(None);
             }
             if id == 2 || id == 10 {
                 live::TOP = 0
@@ -2956,8 +3101,8 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
             let inc = match a {
                 36 => -live::MAX,
                 35 => live::MAX,
-                33 => -438,
-                34 => 438,
+                33 => -live::SPAN,
+                34 => live::SPAN,
                 38 => -55,
                 40 => 55,
                 _ => 0,
@@ -3131,6 +3276,7 @@ unsafe fn ui() {
     }
     style_caption(h);
     live::LIST = state().lock().unwrap().d.list_view;
+    COLLAPSED.store(state().lock().unwrap().d.collapsed, SeqCst);
     if cfg!(debug_assertions) && std::env::args().any(|x| x == "--render") {
         if let (Ok(a), Ok(b)) = (std::env::var("BW_WIDTH"), std::env::var("BW_HEIGHT")) {
             MoveWindow(h, 0, 0, a.parse().unwrap(), b.parse().unwrap(), 0);

@@ -102,6 +102,7 @@ pub fn fetch() {
         } else {
             sec.to_string()
         };
+        let large = k.ends_with("@large");
         let mut cmd = Command::new(exe(0));
         cmd.creation_flags(CREATE_NO_WINDOW | IDLE_PRIORITY_CLASS)
             .stdin(Stdio::null())
@@ -124,7 +125,11 @@ pub fn fetch() {
                 "-frames:v",
                 "1",
                 "-vf",
-                "scale=384:216:force_original_aspect_ratio=increase,crop=384:216,format=bgr24",
+                if large {
+                    "scale=960:540:force_original_aspect_ratio=increase,crop=960:540,format=bgr24"
+                } else {
+                    "scale=384:216:force_original_aspect_ratio=increase,crop=384:216,format=bgr24"
+                },
                 "-threads",
                 "1",
                 "-f",
@@ -136,7 +141,7 @@ pub fn fetch() {
             let pipe = child.stdout.take().unwrap();
             let read = thread::spawn(move || {
                 let mut v = vec![];
-                let _ = pipe.take(384 * 216 * 3 + 1).read_to_end(&mut v);
+                let _ = pipe.take(960 * 540 * 3 + 1).read_to_end(&mut v);
                 v
             });
             let start = Instant::now();
@@ -158,12 +163,20 @@ pub fn fetch() {
         }
         let mut t = cache().lock().unwrap();
         t.wanted.retain(|i| i.0 != k);
+        if large {
+            t.images.retain(|(key, _)| !key.ends_with("@large"));
+        }
         t.images.push_front((k, pixels));
-        t.images.truncate(28);
+        t.images.truncate(96);
     }
 }
 pub unsafe fn picture(c: &Canvas, j: &Job, x: i32, y: i32, width: i32, height: i32, sec: u32) {
-    let key = format!("{}@{}", j.key, sec);
+    let key = format!(
+        "{}@{}{}",
+        j.key,
+        sec,
+        if width > 450 { "@large" } else { "" }
+    );
     let mut t = cache().lock().unwrap();
     let exact = t.images.iter().position(|(k, _)| k == &key);
     if exact.is_none() && !t.wanted.iter().any(|v| v.0 == key) {
@@ -176,27 +189,32 @@ pub unsafe fn picture(c: &Canvas, j: &Job, x: i32, y: i32, width: i32, height: i
     });
     if let Some(i) = cached {
         let pixels = &t.images[i].1;
-        if pixels.len() == 384 * 216 * 3 {
+        let (iw, ih) = if pixels.len() == 960 * 540 * 3 {
+            (960, 540)
+        } else {
+            (384, 216)
+        };
+        if pixels.len() == (iw * ih * 3) as usize {
             let mut bi: BITMAPINFO = zeroed();
             bi.bmiHeader.biSize = 40;
-            bi.bmiHeader.biWidth = 384;
-            bi.bmiHeader.biHeight = -216;
+            bi.bmiHeader.biWidth = iw;
+            bi.bmiHeader.biHeight = -ih;
             bi.bmiHeader.biPlanes = 1;
             bi.bmiHeader.biBitCount = 24;
             let reg = CreateRoundRectRgn(x, y, x + width + 1, y + height + 1, 14, 14);
             let saved = SaveDC(c.dc);
             clip_round(c.dc, reg);
             SetStretchBltMode(c.dc, HALFTONE as i32);
-            let crop = (216 * width / height).min(384);
-            let ch = (384 * height / width).min(216);
+            let crop = (ih * width / height).min(iw);
+            let ch = (iw * height / width).min(ih);
             StretchDIBits(
                 c.dc,
                 x,
                 y,
                 width,
                 height,
-                (384 - crop) / 2,
-                (216 - ch) / 2,
+                (iw - crop) / 2,
+                (ih - ch) / 2,
                 crop,
                 ch,
                 pixels.as_ptr() as _,
@@ -390,6 +408,7 @@ pub static mut DRAG: bool = false;
 pub static mut LIST: bool = false;
 pub static mut TOP: i32 = 0;
 pub static mut MAX: i32 = 0;
+pub static mut SPAN: i32 = 438;
 pub static mut THUMB: i32 = 0;
 pub static mut SETTINGS: bool = false;
 pub unsafe fn lookup(x: i32, y: i32) -> i32 {
@@ -418,7 +437,7 @@ pub unsafe fn lift(c: &Canvas, h: HWND) {
         }
         let old = SaveDC(c.dc);
         if matches!(PAGE, 2 | 10) && y > 145 {
-            IntersectClipRect(c.dc, 230, 152, 1030, 598);
+            IntersectClipRect(c.dc, 230, 152, 1030 + View::window(h).extra, 154 + SPAN);
         }
         let reg = CreateRoundRectRgn(x, y - 3, r + 1, b - 2, 15, 15);
         clip_round(c.dc, reg);
@@ -429,19 +448,25 @@ pub unsafe fn lift(c: &Canvas, h: HWND) {
     }
 }
 pub unsafe fn scroll(y: i32) {
-    TOP = (((y - 154 - THUMB / 2) as f64 / (438 - THUMB).max(1) as f64) * MAX as f64)
+    TOP = (((y - 154 - THUMB / 2) as f64 / (SPAN - THUMB).max(1) as f64) * MAX as f64)
         .round()
         .clamp(0., MAX as f64) as i32
 }
-pub unsafe fn queue_page(c: &Canvas, s: &State) {
+pub unsafe fn queue_page(c: &Canvas, s: &State, view: View) {
+    let dx = view.extra;
+    SPAN = 438 + view.tall;
+    let end = 154 + SPAN;
     let library = PAGE == 10;
+    if library && library::folders(c, &s.d, view) {
+        return;
+    }
     let mut v: Vec<_> =
         s.d.jobs
             .iter()
             .enumerate()
             .filter(|(_, j)| {
                 if library {
-                    library::included(j)
+                    library::included(j) && library::selected(j)
                 } else {
                     matches!(&*j.status, "Queued" | "Running")
                 }
@@ -454,14 +479,15 @@ pub unsafe fn queue_page(c: &Canvas, s: &State) {
     }
     let n = v.len();
     if library {
-        let bytes = v.iter().map(|(_, j)| j.after).sum();
+        c.button(238, 103, 119, "‹  Folders", false, 141);
+        c.button(367, 103, 158, "Recompress  ▾", false, 142);
         c.text(
-            238,
+            540,
             108,
-            502,
-            17,
+            215 + dx,
+            15,
             MINT,
-            &format!("{n} videos   •   {}   •   Newest first", size(bytes)),
+            &format!("{n}   •   {}", library::folder_name()),
             true,
         );
     } else {
@@ -469,13 +495,14 @@ pub unsafe fn queue_page(c: &Canvas, s: &State) {
         c.button(393, 103, 145, "Clear waiting", false, 18);
         c.text(555, 110, 180, 14, DIM, &format!("{n} in queue"), false);
     }
-    c.button(763, 103, 90, "Top", false, 112);
-    c.button(865, 103, 76, "Grid", !LIST, 110);
-    c.button(950, 103, 74, "List", LIST, 111);
-    let columns = if LIST { 1 } else { 3 };
+    c.button(763 + dx, 103, 90, "Top", false, 112);
+    c.button(865 + dx, 103, 76, "Grid", !LIST, 110);
+    c.button(950 + dx, 103, 74, "List", LIST, 111);
+    let columns = if LIST { 1 } else { (774 + dx) / 258 };
+    let stride = (774 + dx) / columns;
     let pitch = if LIST { 55 } else { 219 };
     let rows = (n as i32 + columns - 1) / columns;
-    MAX = (rows * pitch - 438).max(0);
+    MAX = (rows * pitch - SPAN).max(0);
     TOP = TOP.clamp(0, MAX);
     if n == 0 {
         c.text(
@@ -494,14 +521,14 @@ pub unsafe fn queue_page(c: &Canvas, s: &State) {
         return;
     }
     let dc = SaveDC(c.dc);
-    IntersectClipRect(c.dc, 230, 154, 1010, 592);
+    IntersectClipRect(c.dc, 230, 154, 1010 + dx, end);
     for (i, (idx, j)) in v.iter().enumerate() {
         let y = 156 + (i as i32 / columns) * pitch - TOP;
-        if y >= 592 || y + pitch <= 154 {
+        if y >= end || y + pitch <= 154 {
             continue;
         }
-        let x = 238 + (i as i32 % columns) * 258;
-        let width = if LIST { 762 } else { 246 };
+        let x = 238 + (i as i32 % columns) * stride;
+        let width = stride - 12;
         let height = pitch - 10;
         let mut item;
         let j = if library {
@@ -538,9 +565,9 @@ pub unsafe fn queue_page(c: &Canvas, s: &State) {
         };
         if LIST {
             picture(c, j, x + 6, y + 4, 66, 37, 0);
-            c.text(x + 85, y + 10, 431, 15, FG, &name(&j.path), true);
+            c.text(x + 85, y + 10, 431 + dx, 15, FG, &name(&j.path), true);
             c.text(
-                x + 532,
+                x + 532 + dx,
                 y + 11,
                 96,
                 13,
@@ -553,7 +580,7 @@ pub unsafe fn queue_page(c: &Canvas, s: &State) {
                 false,
             );
             c.text(
-                x + 637,
+                x + 637 + dx,
                 y + 10,
                 119,
                 14,
@@ -562,7 +589,7 @@ pub unsafe fn queue_page(c: &Canvas, s: &State) {
                 true,
             );
         } else {
-            picture(c, j, x + 7, y + 7, 232, 130, 0);
+            picture(c, j, x + 7, y + 7, width - 14, 130, 0);
             c.rect(
                 x + 15,
                 y + 15,
@@ -582,12 +609,12 @@ pub unsafe fn queue_page(c: &Canvas, s: &State) {
             );
             if active {
                 let m = meter().lock().unwrap();
-                let end = percent(&m) * 232 / 100;
+                let end = percent(&m) * (width - 14) / 100;
                 if end > 0 {
                     c.rect(x + 7, y + 133, end, 4, MINT, 3)
                 }
             }
-            c.text(x + 13, y + 143, 219, 15, FG, &title, true);
+            c.text(x + 13, y + 143, width - 27, 15, FG, &title, true);
             let label = if lab::classify(&j.path) == "Call of Duty" {
                 "Call of Duty"
             } else {
@@ -596,7 +623,7 @@ pub unsafe fn queue_page(c: &Canvas, s: &State) {
             c.text(
                 x + 13,
                 y + 171,
-                219,
+                width - 27,
                 13,
                 DIM,
                 &if library {
@@ -611,7 +638,7 @@ pub unsafe fn queue_page(c: &Canvas, s: &State) {
             )
         }
         let top = y.max(154);
-        let bottom = (y + height).min(592);
+        let bottom = (y + height).min(end);
         if bottom > top {
             hit(
                 x,
@@ -630,11 +657,11 @@ pub unsafe fn queue_page(c: &Canvas, s: &State) {
     }
     RestoreDC(c.dc, dc);
     if MAX > 0 {
-        THUMB = (438 * 438 / (MAX + 438)).max(30);
-        let start = 154 + TOP * (438 - THUMB) / MAX;
-        c.rect(1016, 154, 6, 438, LINE, 6);
-        c.rect(1015, start, 8, THUMB, 0x8cafbe, 8);
-        hit(1007, 154, 25, 438, 119)
+        THUMB = (SPAN * SPAN / (MAX + SPAN)).max(30);
+        let start = 154 + TOP * (SPAN - THUMB) / MAX;
+        c.rect(1016 + dx, 154, 6, SPAN, LINE, 6);
+        c.rect(1015 + dx, start, 8, THUMB, 0x8cafbe, 8);
+        hit(1007 + dx, 154, 25, SPAN, 119)
     }
 }
 
@@ -685,7 +712,13 @@ fn output_size_ratio() {
     m.src = 0;
     assert!(!size_lines(&m, false).0.contains('%'));
 }
-pub unsafe fn convert(c: &Canvas, s: &State) {
+pub unsafe fn convert(c: &Canvas, s: &State, v: View) {
+    let (dx, dy) = (v.extra, v.tall);
+    let pw = (358 + dx).min((201 + dy) * 16 / 9 + 1);
+    let ph = pw * 9 / 16;
+    let padx = (358 + dx - pw) / 2;
+    let pady = (201 + dy - ph) / 2;
+    let offset = dy / 2;
     let m = meter().lock().unwrap().clone();
     let job = s.active.map(|i| &s.d.jobs[i]);
     let paused = PAUSE.load(SeqCst) || !s.hold.is_empty();
@@ -699,26 +732,26 @@ pub unsafe fn convert(c: &Canvas, s: &State) {
         0
     };
     let pct = percent(&m);
-    c.rect(238, 104, 787, 342, PANEL, 26);
+    c.rect(238, 104, 787 + dx, 342 + dy, PANEL, 26);
     if let Some(j) = job {
         let sec = if m.time > 0. {
             ((m.time.min((m.duration - 0.6).max(0.)) / 3.).floor() * 3.) as u32
         } else {
             0
         };
-        picture(c, j, 253, 120, 358, 201, sec);
-        c.rect(264, 131, 128, 28, 0x101826, 14);
+        picture(c, j, 253 + padx, 120 + pady, pw, ph, sec);
+        c.rect(264 + padx, 131 + pady, 128, 28, 0x101826, 14);
         c.text(
-            274,
-            134,
+            274 + padx,
+            134 + pady,
             113,
             13,
             MINT,
             &format!("Source   {}", stamp(sec as f64)),
             true,
         );
-        c.text(632, 119, 373, 18, FG, &name(&j.path), true);
-        c.text(632, 152, 370, 14, DIM, &m.format, false);
+        c.text(632 + dx, 119 + offset, 373, 18, FG, &name(&j.path), true);
+        c.text(632 + dx, 152 + offset, 370, 14, DIM, &m.format, false);
         let title = if paused {
             "On hold".into()
         } else if encoding {
@@ -728,8 +761,8 @@ pub unsafe fn convert(c: &Canvas, s: &State) {
         } else {
             "Sampling".into()
         };
-        c.text(629, 176, 365, 37, MINT, &title, true);
-        c.text(632, 230, 372, 15, FG, &s.stage, true);
+        c.text(629 + dx, 176 + offset, 365, 37, MINT, &title, true);
+        c.text(632 + dx, 230 + offset, 372, 15, FG, &s.stage, true);
         let label = if encoding {
             format!(
                 "{} / {}   •   {:.1} fps   •   {:.2}×",
@@ -741,7 +774,7 @@ pub unsafe fn convert(c: &Canvas, s: &State) {
         } else {
             profile(&j.opt)
         };
-        c.text(632, 262, 371, 14, DIM, &label, false);
+        c.text(632 + dx, 262 + offset, 371, 14, DIM, &label, false);
         let eta = if encoding && m.speed > 0. && !paused {
             format!(
                 "~{} left to encode",
@@ -750,7 +783,7 @@ pub unsafe fn convert(c: &Canvas, s: &State) {
         } else {
             "".into()
         };
-        c.text(632, 292, 375, 14, MINT, &eta, true);
+        c.text(632 + dx, 292 + offset, 375, 14, MINT, &eta, true);
         let mut marks = vec![0; 52];
         let max = m.trail.iter().copied().fold(1f64, f64::max);
         for (i, &v) in m.trail.iter().rev().enumerate() {
@@ -758,36 +791,44 @@ pub unsafe fn convert(c: &Canvas, s: &State) {
         }
         for (i, h) in marks.iter().enumerate() {
             c.rect(
-                256 + i as i32 * 7,
-                354 - h,
-                4,
+                256 + (358 + dx) * i as i32 / 52,
+                354 + dy - h,
+                (358 + dx) / 52 - 2,
                 h + 3,
                 if *h > 0 { 0x66cebf } else { 0x42556a },
                 3,
             )
         }
         let (actual, estimate) = size_lines(&m, validating);
-        c.text(632, 318, 380, 15, FG, &actual, true);
-        c.text(632, 343, 380, 14, DIM, &estimate, false);
+        c.text(632 + dx, 318 + offset, 380, 15, FG, &actual, true);
+        c.text(632 + dx, 343 + offset, 380, 14, DIM, &estimate, false);
         if m.frame > 0 {
-            c.text(852, 292, 153, 14, DIM, &format!("Frame {}", m.frame), false);
+            c.text(
+                852 + dx,
+                292 + offset,
+                153,
+                14,
+                DIM,
+                &format!("Frame {}", m.frame),
+                false,
+            );
         }
         for (i, title) in ["Analyze", "Encode", "Verify"].iter().enumerate() {
-            let x = 256 + i as i32 * 254;
-            c.rect(x, 379, 241, 7, LINE, 6);
+            let x = 256 + i as i32 * (254 + dx / 3);
+            c.rect(x, 379 + dy, 241 + dx / 3, 7, LINE, 6);
             let fill = if phase > i {
-                241
+                241 + dx / 3
             } else if phase == i && i == 1 {
-                241 * pct / 100
+                (241 + dx / 3) * pct / 100
             } else {
                 0
             };
             if fill > 0 {
-                c.rect(x, 379, fill, 7, MINT, 6)
+                c.rect(x, 379 + dy, fill, 7, MINT, 6)
             }
             c.text(
                 x,
-                394,
+                394 + dy,
                 236,
                 14,
                 if i <= phase { MINT } else { DIM },
@@ -819,10 +860,10 @@ pub unsafe fn convert(c: &Canvas, s: &State) {
         c.button(266, 274, 180, "Batch settings", false, 115)
     }
     let next = s.d.jobs.iter().find(|j| j.status == "Queued");
-    c.text(240, 460, 100, 13, MINT, "UP NEXT", true);
+    c.text(240, 460 + dy, 100, 13, MINT, "UP NEXT", true);
     c.text(
         329,
-        458,
+        458 + dy,
         686,
         15,
         FG,
@@ -833,17 +874,17 @@ pub unsafe fn convert(c: &Canvas, s: &State) {
     );
     c.text(
         240,
-        495,
+        495 + dy,
         780,
         14,
         DIM,
         &format!("New jobs   /   {}", profile(&s.d.opt)),
         false,
     );
-    c.button(238, 545, 144, "Add videos", true, 10);
-    c.button(394, 545, 144, "Add folder", false, 11);
-    c.button(550, 545, 152, "Job queue", false, 2);
-    c.button(714, 545, 165, "Batch settings", false, 115);
+    c.button(238, 545 + dy, 144, "Add videos", true, 10);
+    c.button(394, 545 + dy, 144, "Add folder", false, 11);
+    c.button(550, 545 + dy, 152, "Job queue", false, 2);
+    c.button(714, 545 + dy, 165, "Batch settings", false, 115);
 }
 
 fn nice(v: f64) -> f64 {
@@ -891,10 +932,19 @@ pub unsafe fn chart(c: &Canvas, h: HWND, d: &Data) {
     let n = points.len() - 1;
     let (before, after) = points[n];
     let saved = before.saturating_sub(after);
+    let v = View::window(h);
+    let (dx, dy) = (v.extra, v.tall);
     let top = nice(before as f64 / 1e9 * 1.055);
-    c.rect(238, 100, 385, 110, 0x123337, 23);
-    c.rect(635, 100, 188, 110, PANEL, 23);
-    c.rect(835, 100, 190, 110, PANEL, 23);
+    c.rect(238, 100, 385 + dx / 2, 110, 0x123337, 23);
+    c.rect(635 + dx / 2, 100, 188 + dx / 4, 110, PANEL, 23);
+    c.rect(
+        835 + dx / 2 + dx / 4,
+        100,
+        190 + dx - dx / 2 - dx / 4,
+        110,
+        PANEL,
+        23,
+    );
     c.text(259, 112, 330, 13, MINT, "LIFETIME SIZE SAVINGS", true);
     c.text(257, 142, 235, 35, FG, &size(saved), true);
     c.text(
@@ -906,12 +956,12 @@ pub unsafe fn chart(c: &Canvas, h: HWND, d: &Data) {
         &format!("{:.1}% less", saved as f64 * 100. / before.max(1) as f64),
         true,
     );
-    c.text(651, 112, 165, 13, DIM, "CONVERTED", true);
-    c.text(651, 144, 160, 31, FG, &n.to_string(), true);
+    c.text(651 + dx / 2, 112, 165, 13, DIM, "CONVERTED", true);
+    c.text(651 + dx / 2, 144, 160, 31, FG, &n.to_string(), true);
     let secs: f64 = d.jobs.iter().filter(|x| done(x)).map(|x| x.seconds).sum();
-    c.text(853, 112, 150, 13, DIM, "FOOTAGE", true);
+    c.text(853 + dx / 2 + dx / 4, 112, 150, 13, DIM, "FOOTAGE", true);
     c.text(
-        851,
+        851 + dx / 2 + dx / 4,
         144,
         162,
         30,
@@ -923,7 +973,7 @@ pub unsafe fn chart(c: &Canvas, h: HWND, d: &Data) {
         },
         true,
     );
-    c.rect(238, 222, 787, 288, PANEL, 24);
+    c.rect(238, 222, 787 + dx, 288 + dy, PANEL, 24);
     c.text(257, 234, 231, 18, FG, "Cumulative size", true);
     for (x, color, label, num) in [
         (508, RED, "Original", before),
@@ -940,7 +990,7 @@ pub unsafe fn chart(c: &Canvas, h: HWND, d: &Data) {
             true,
         )
     }
-    let (l, t, width, height) = (317, 286, 671, 161);
+    let (l, t, width, height) = (317, 286, 671 + dx, 161 + dy);
     let bottom = t + height;
     // Rasterize at the physical viewport size. Hover changes only the overlay.
     let mut extent = [
@@ -989,7 +1039,8 @@ pub unsafe fn chart(c: &Canvas, h: HWND, d: &Data) {
                             color = blend(
                                 color,
                                 col,
-                                (1.45 * height as f64 / 161. + 0.5 - (u - k).abs()).clamp(0., 1.),
+                                (1.45 * height as f64 / (161 + dy) as f64 + 0.5 - (u - k).abs())
+                                    .clamp(0., 1.),
                             )
                         }
                     }
@@ -1031,7 +1082,7 @@ pub unsafe fn chart(c: &Canvas, h: HWND, d: &Data) {
     for i in 0..5 {
         c.text(
             258,
-            t + 40 * i - 11,
+            t + height * i / 4 - 11,
             58,
             12,
             DIM,
@@ -1053,7 +1104,15 @@ pub unsafe fn chart(c: &Canvas, h: HWND, d: &Data) {
             false,
         )
     }
-    c.text(594, 478, 235, 13, DIM, "Videos converted", true);
+    c.text(
+        594 + dx / 2,
+        478 + dy,
+        235,
+        13,
+        DIM,
+        "Videos converted",
+        true,
+    );
     if n == 0 {
         c.text(
             432,
@@ -1086,7 +1145,7 @@ pub unsafe fn chart(c: &Canvas, h: HWND, d: &Data) {
         c.rect(x - 4, y - 4, 8, 8, col, 8)
     }
     if hovering {
-        let tx = if x > 756 { x - 222 } else { x + 12 };
+        let tx = if x > 756 + dx { x - 222 } else { x + 12 };
         c.rect(tx, 296, 208, 128, PANEL, 17);
         c.text(tx + 13, 303, 183, 15, FG, &format!("{k} videos"), true);
         for (i, (label, val, col)) in [
