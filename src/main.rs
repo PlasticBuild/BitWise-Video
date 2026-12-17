@@ -1774,7 +1774,16 @@ const NAV: [usize; 11] = [0, 10, 1, 2, 3, 4, 6, 7, 8, 5, 9];
 fn narrow(px: i32, dpi: u32) -> bool {
     px as i64 * 96 < 1060 * dpi.max(96) as i64
 }
+const MENU_DELAY: u32 = 250;
+const MENU_TIMER: usize = 2;
+static MENU_ARMED: AtomicBool = AtomicBool::new(false);
+unsafe fn cancel_hover(h: HWND) {
+    if MENU_ARMED.swap(false, SeqCst) {
+        KillTimer(h, MENU_TIMER);
+    }
+}
 unsafe fn dismiss_menu(h: HWND) {
+    cancel_hover(h);
     if PEEK.swap(false, SeqCst) {
         live::HOVER = -1;
         library::resize(h);
@@ -1842,7 +1851,7 @@ impl View {
             r.right,
             r.bottom,
             GetDpiForWindow(hwnd).max(96),
-            narrow(r.right, GetDpiForWindow(hwnd)) && !PEEK.load(SeqCst),
+            narrow(r.right, GetDpiForWindow(hwnd)),
             matches!(PAGE, 0 | 2 | 10) || (PAGE == 1 && !live::SETTINGS),
         )
     }
@@ -1939,115 +1948,6 @@ unsafe fn paint(h: HWND) {
     let pending = d.jobs.iter().filter(|j| j.status == "Queued").count();
     let (sx, sy, sw, sh) = (v.left, v.top, v.side, v.full_height);
     let (dx, dy) = (v.extra, v.tall);
-    let small = sw < 100;
-    live::gradient(
-        c.dc,
-        sx - 2,
-        sy - 2,
-        sw + 2,
-        sh + 4,
-        0x152539,
-        0x0c1422,
-        true,
-    );
-    c.rect(sx + sw - 1, sy, 1, sh, 0x314154, 0);
-    if !small {
-        for i in 0..3 {
-            c.rect(sx + 18 + i * 8, sy + 36 - i * 6, 5, 12 + i * 12, MINT, 5)
-        }
-        c.text(sx + 49, sy + 20, 110, 22, FG, "BitWise", true);
-        c.text(sx + 50, sy + 48, 104, 11, MINT, "V I D E O", true);
-        c.text(
-            sx + 20,
-            sy + sh - 99,
-            163,
-            12,
-            DIM,
-            "LOCAL PROCESSING",
-            true,
-        );
-        c.text(
-            sx + 20,
-            sy + sh - 73,
-            165,
-            14,
-            FG,
-            &format!("{} waiting", pending),
-            false,
-        );
-        c.text(
-            sx + 20,
-            sy + sh - 45,
-            170,
-            12,
-            DIM,
-            concat!("BitWise Video   /   ", env!("CARGO_PKG_VERSION")),
-            false,
-        );
-    }
-    if small {
-        for i in 0..3 {
-            c.rect(sx + 18 + i * 8, sy + 36 - i * 6, 5, 12 + i * 12, MINT, 5)
-        }
-        // Keycap and disclosure arrow share the full click target.
-        let over = live::HOVER == 140;
-        c.rect(
-            sx + 7,
-            sy + 77,
-            44,
-            35,
-            if over { 0x205051 } else { LINE },
-            11,
-        );
-        c.rect(sx + 11, sy + 83, 25, 24, 0x0b1626, 6);
-        c.rect(sx + 11, sy + 82, 25, 22, 0x435873, 6);
-        c.text(sx + 16, sy + 82, 21, 12, FG, "F9", true);
-        c.glyph(sx + 37, sy + 89, 10, MINT, 0xe76c);
-        hit(sx + 7, sy + 77, 44, 35, 140);
-    }
-    for (row, &i) in NAV.iter().enumerate() {
-        let y = sy
-            + if small {
-                122 + row as i32 * 45
-            } else {
-                87 + row as i32 * 45
-            };
-        let on = PAGE == i as i32;
-        let id = if i == 10 { 118 } else { i as i32 };
-        let over = live::HOVER == id;
-        if on || over {
-            c.rect(sx + 6, y, sw - 12, 42, if on { 0x1e393e } else { LINE }, 14);
-        }
-        if on {
-            c.rect(sx + 6, y + 10, 3, 22, MINT, 3)
-        }
-        c.glyph(
-            sx + 20,
-            y + 12,
-            18,
-            if on {
-                MINT
-            } else if over {
-                FG
-            } else {
-                DIM
-            },
-            NAV_ICONS[i],
-        );
-        if !small {
-            c.text(
-                sx + 51,
-                y + 8,
-                145,
-                16,
-                if on { MINT } else { FG },
-                TABS[i],
-                on,
-            );
-        }
-        hit(sx + 6, y, sw - 12, 42, id);
-    }
-    hit(sx + 6, sy + 12, sw - 12, 58, 143);
     c.text(238, 20, 580, 30, FG, TABS[PAGE as usize], true);
     c.text(
         239,
@@ -2374,6 +2274,141 @@ unsafe fn paint(h: HWND) {
     );
     c.button(921 + dx, 623 + dy, 91, "Skip", false, 51);
     drop(s);
+    let rail = sw == 58;
+    let overlay = rail && PEEK.load(SeqCst);
+    let sw = if overlay { 205 } else { sw };
+    if overlay {
+        // Keep all underlying content in place and prevent clicks through the menu.
+        HITS.with(|hits| {
+            let mut hits = hits.borrow_mut();
+            for r in hits.iter_mut() {
+                r.0 = r.0.max(sx + sw)
+            }
+            hits.retain(|r| r.2 > r.0);
+        });
+    }
+    let small = sw < 100;
+    live::gradient(
+        c.dc,
+        sx - 2,
+        sy - 2,
+        sw + 2,
+        sh + 4,
+        0x152539,
+        0x0c1422,
+        true,
+    );
+    c.rect(sx + sw - 1, sy, 1, sh, 0x314154, 0);
+    if !small {
+        for i in 0..3 {
+            c.rect(sx + 18 + i * 8, sy + 36 - i * 6, 5, 12 + i * 12, MINT, 5)
+        }
+        c.text(sx + 49, sy + 20, 110, 22, FG, "BitWise", true);
+        c.text(sx + 50, sy + 48, 104, 11, MINT, "V I D E O", true);
+        if !rail {
+            c.text(
+                sx + 20,
+                sy + sh - 99,
+                163,
+                12,
+                DIM,
+                "LOCAL PROCESSING",
+                true,
+            );
+            c.text(
+                sx + 20,
+                sy + sh - 73,
+                165,
+                14,
+                FG,
+                &format!("{} waiting", pending),
+                false,
+            );
+            c.text(
+                sx + 20,
+                sy + sh - 45,
+                170,
+                12,
+                DIM,
+                concat!("BitWise Video   /   ", env!("CARGO_PKG_VERSION")),
+                false,
+            );
+        }
+    }
+    if small {
+        for i in 0..3 {
+            c.rect(sx + 18 + i * 8, sy + 36 - i * 6, 5, 12 + i * 12, MINT, 5)
+        }
+    }
+    if rail {
+        if overlay {
+            c.text(sx + 56, sy + 81, 138, 15, DIM, "Hide menu", false);
+        }
+        // Keycap and disclosure arrow share the full click target.
+        let over = live::HOVER == 140;
+        c.rect(
+            sx + 7,
+            sy + 77,
+            44,
+            35,
+            if over { 0x205051 } else { LINE },
+            11,
+        );
+        c.rect(sx + 11, sy + 83, 25, 24, 0x0b1626, 6);
+        c.rect(sx + 11, sy + 82, 25, 22, 0x435873, 6);
+        c.text(sx + 16, sy + 82, 21, 12, FG, "F9", true);
+        c.glyph(
+            sx + 37,
+            sy + 89,
+            10,
+            MINT,
+            if overlay { 0xe76b } else { 0xe76c },
+        );
+        hit(sx + 7, sy + 77, 44, 35, 140);
+    }
+    for (row, &i) in NAV.iter().enumerate() {
+        let y = sy
+            + if rail {
+                122 + row as i32 * 45
+            } else {
+                87 + row as i32 * 45
+            };
+        let on = PAGE == i as i32;
+        let id = if i == 10 { 118 } else { i as i32 };
+        let over = live::HOVER == id;
+        if on || over {
+            c.rect(sx + 6, y, sw - 12, 42, if on { 0x1e393e } else { LINE }, 14);
+        }
+        if on {
+            c.rect(sx + 6, y + 10, 3, 22, MINT, 3)
+        }
+        c.glyph(
+            sx + 20,
+            y + 12,
+            18,
+            if on {
+                MINT
+            } else if over {
+                FG
+            } else {
+                DIM
+            },
+            NAV_ICONS[i],
+        );
+        if !small {
+            c.text(
+                sx + 51,
+                y + 8,
+                145,
+                16,
+                if on { MINT } else { FG },
+                TABS[i],
+                on,
+            );
+        }
+        hit(sx + 6, y, sw - 12, 42, id);
+    }
+    hit(sx + 6, sy + 12, sw - 12, 58, 143);
     live::lift(&c, h);
     if small {
         let hover = live::HOVER;
@@ -2818,7 +2853,10 @@ unsafe fn click(h: HWND, id: i32) -> R<()> {
         }
         121..=127 => update::click(id)?,
         140 => {
-            if View::window(h).side == 58 {
+            cancel_hover(h);
+            if PEEK.load(SeqCst) {
+                dismiss_menu(h);
+            } else if View::window(h).side == 58 {
                 PEEK.store(true, SeqCst);
                 library::resize(h);
                 position_editor(h);
@@ -3166,6 +3204,30 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
         }
         WM_PAINT => paint(h),
         WM_ERASEBKGND => return 1,
+        WM_TIMER if a == MENU_TIMER => {
+            if MENU_ARMED.load(SeqCst) {
+                cancel_hover(h);
+                let mut pt: POINT = zeroed();
+                GetCursorPos(&mut pt);
+                let here = WindowFromPoint(pt) == h;
+                ScreenToClient(h, &mut pt);
+                let v = View::window(h);
+                let (x, y) = v.local(pt.x, pt.y);
+                if here
+                    && v.side == 58
+                    && x >= v.left
+                    && x < v.left + 58
+                    && y >= v.top
+                    && y < v.top + v.full_height
+                    && !PEEK.load(SeqCst)
+                    && EDIT.is_null()
+                    && !live::DRAG
+                {
+                    let _ = click(h, 140);
+                    InvalidateRect(h, null(), 0);
+                }
+            }
+        }
         WM_TIMER => {
             if a == 1 {
                 update::swap();
@@ -3220,6 +3282,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
         }
         WM_CAPTURECHANGED => live::DRAG = false,
         WM_LBUTTONUP => {
+            cancel_hover(h);
             if live::DRAG {
                 live::DRAG = false;
                 ReleaseCapture();
@@ -3256,11 +3319,25 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
             InvalidateRect(h, null(), 0);
         }
         WM_MOUSEMOVE => {
-            if PEEK.load(SeqCst) {
-                let v = View::window(h);
-                let (x, y) = v.local(b as i16 as i32, (b >> 16) as i16 as i32);
-                if x < v.left || x >= v.left + v.side || y < v.top || y >= v.top + v.full_height {
-                    dismiss_menu(h);
+            let v = View::window(h);
+            let (x, y) = v.local(b as i16 as i32, (b >> 16) as i16 as i32);
+            let open = PEEK.load(SeqCst);
+            let width = if open { 205 } else { 58 };
+            if v.side != 58
+                || x < v.left
+                || x >= v.left + width
+                || y < v.top
+                || y >= v.top + v.full_height
+            {
+                dismiss_menu(h);
+            } else if !open
+                && a & 1 == 0
+                && !live::DRAG
+                && EDIT.is_null()
+                && !MENU_ARMED.swap(true, SeqCst)
+            {
+                if SetTimer(h, MENU_TIMER, MENU_DELAY, None) == 0 {
+                    MENU_ARMED.store(false, SeqCst);
                 }
             }
             let (mx, my) = View::window(h).local(b as i16 as i32, (b >> 16) as i16 as i32);
@@ -3292,11 +3369,13 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
             }
         }
         WM_SIZE if a == SIZE_MINIMIZED as usize => {
+            cancel_hover(h);
             PEEK.store(false, SeqCst);
             library::close();
             ShowWindow(h, SW_HIDE);
         }
         WM_SIZE => {
+            cancel_hover(h);
             PEEK.store(false, SeqCst);
             library::resize(h);
             position_editor(h);

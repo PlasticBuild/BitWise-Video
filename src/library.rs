@@ -52,11 +52,16 @@ pub unsafe fn resize(h: HWND) {
     let child = PLAYER.with(|p| p.borrow().as_ref().map(|a| a.child));
     if let Some(child) = child {
         let v = View::window(h);
+        let inset = if PEEK.load(SeqCst) && v.side == 58 {
+            94
+        } else {
+            0
+        };
         MoveWindow(
             child,
-            v.x + 263 * v.w / 1060,
+            v.x + (263 + inset) * v.w / 1060,
             v.y + 101 * v.h / 690,
-            (736 + v.extra) * v.w / 1060,
+            (736 + v.extra - inset) * v.w / 1060,
             (414 + v.tall) * v.h / 690,
             1,
         );
