@@ -1627,6 +1627,7 @@ extern "system" {
 
 const PDH_FMT_NOCAP100: u32 = 0x8000;
 mod black_frames;
+mod export;
 mod installer;
 mod lab;
 mod library;
@@ -4256,6 +4257,7 @@ unsafe fn click(h: HWND, id: i32) -> R<()> {
         }
         141 => library::select(None),
         142 => library::recompress(h)?,
+        153 => library::export_current(h)?,
         152 => {
             let paths = pick(h, false)?;
             match paths.as_slice() {
@@ -4704,6 +4706,10 @@ unsafe fn style_caption(h: HWND) {
 
 unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
     match m {
+        export::FINISHED => {
+            export::finished(h);
+            return 0;
+        }
         WM_DROPFILES => {
             playback::dropped(h, a as HDROP);
             return 0;
@@ -5050,6 +5056,14 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
                 InvalidateRect(h, null(), 0);
             }
             if action == 2 {
+                if export::busy() {
+                    msg(
+                        h,
+                        "Please let the video export finish before exiting.",
+                        false,
+                    );
+                    return 0;
+                }
                 let busy = state().lock().unwrap().active.is_some() || studio::TASK.load(SeqCst);
                 if busy {
                     ShowWindow(h, SW_RESTORE);

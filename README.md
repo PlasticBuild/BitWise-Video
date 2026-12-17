@@ -174,4 +174,6 @@ Build with stable Rust on Windows x64 using `cargo build --release --locked`. Th
 
 Library displays completed video conversions from local history and opens the output at its saved path. No extra copies are created. Grid and List show the newest videos first. BitWise embeds the 64-bit VLC 3 runtime in its Library. Click **Open video**, drop a local video onto BitWise, choose a Library clip or click **Play** in History. Windows **Open with** also accepts the installed BitWiseVideo.exe, even when it is already running. Opening a file for playback does not queue it or change Windows file associations. Click the timeline to seek, press Space to pause or resume, M to mute and Esc to close the player.
 
+**Export** beside Mute saves a separate full-length copy of the playing file. Choose a new name and location. The app keeps the original file format, quality and audio tracks and never overwrites an existing file. Copies saved into a watched folder are excluded from automatic conversion.
+
 Add folder prompts for a preset for that batch. Watch folder stores its own preset for incoming clips. Change it from the dropdown on that folder’s row. Selecting a folder preset leaves the folder’s codec, audio and original-file handling unchanged.

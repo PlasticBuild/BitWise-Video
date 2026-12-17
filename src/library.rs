@@ -40,6 +40,7 @@ struct Player {
     mp: Ptr,
     child: HWND,
     title: String,
+    path: String,
     muted: bool,
 }
 thread_local! {static PLAYER:std::cell::RefCell<Option<Player>>=const{std::cell::RefCell::new(None)};}
@@ -136,6 +137,7 @@ pub unsafe fn open(h: HWND, path: &str, muted: bool) -> R<()> {
             mp,
             child,
             title: name(path),
+            path: path.into(),
             muted,
         })
     });
@@ -185,6 +187,12 @@ pub unsafe fn control(id: i32, x: i32) {
             _ => (),
         }
     });
+}
+pub unsafe fn export_current(h: HWND) -> R<()> {
+    let path = PLAYER
+        .with(|p| p.borrow().as_ref().map(|a| a.path.clone()))
+        .ok_or("Open a video first")?;
+    export::start(h, path)
 }
 static mut TRACK: i32 = 736;
 pub unsafe fn draw(c: &Canvas, v: View) {
@@ -236,8 +244,20 @@ pub unsafe fn draw(c: &Canvas, v: View) {
             false,
             132,
         );
+        c.button(
+            475,
+            548 + dy,
+            113,
+            if export::busy() {
+                "Saving…"
+            } else {
+                "Export"
+            },
+            false,
+            153,
+        );
         c.text(
-            479,
+            600,
             555 + dy,
             133,
             14,
@@ -246,9 +266,9 @@ pub unsafe fn draw(c: &Canvas, v: View) {
             true,
         );
         c.text(
-            614,
+            738,
             555 + dy,
-            391 + dx,
+            267 + dx,
             14,
             FG,
             if state == 7 {
@@ -328,6 +348,7 @@ fn playback_smoke() {
             let a = b.as_ref().unwrap();
             assert_eq!((a.api.media_player_get_state)(a.mp), 4);
         });
+        export::test_playing_copy(&path);
         control(133, 631);
         control(131, 0);
         pump(1000);
