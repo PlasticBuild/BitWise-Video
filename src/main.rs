@@ -376,6 +376,9 @@ fn exe(i: u8) -> PathBuf {
     }
 }
 fn run(i: u8, args: &[&str]) -> R<String> {
+    Ok(String::from_utf8_lossy(&run_bytes(i, args, false)?).into_owned())
+}
+fn run_bytes(i: u8, args: &[&str], black_scan: bool) -> R<Vec<u8>> {
     wait()?;
     let mut cmd = Command::new(exe(i));
     cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
@@ -406,14 +409,17 @@ fn run(i: u8, args: &[&str]) -> R<String> {
     PID.store(p.id(), SeqCst);
     let mut out = p.stdout.take().unwrap();
     let mut err = p.stderr.take().unwrap();
-    let a = thread::spawn(move || {
+    let a = thread::spawn(move || -> std::io::Result<Vec<u8>> {
+        if black_scan {
+            return black_frames::percentages(out);
+        }
         let mut b = vec![];
         if reporting {
             live::parse(out)
         } else {
-            let _ = out.read_to_end(&mut b);
+            out.read_to_end(&mut b)?;
         }
-        b
+        Ok(b)
     });
     let b = thread::spawn(move || {
         let mut b = vec![];
@@ -458,11 +464,7 @@ fn run(i: u8, args: &[&str]) -> R<String> {
         )
         .into());
     }
-    Ok(if i == 2 {
-        log.into_owned()
-    } else {
-        String::from_utf8_lossy(&stdout).into_owned()
-    })
+    Ok(if i == 2 { stderr } else { stdout? })
 }
 fn probe(p: &str, count: bool) -> R<Value> {
     let mut args = vec![
@@ -995,12 +997,23 @@ fn attempt(j: &mut Job) -> R<()> {
             return Err("Audio hash mismatch".into());
         }
     }
-    run(
-        0,
-        &[
-            "-xerror", "-i", &t.0, "-map", "0:v", "-map", "0:a?", "-f", "null", "-",
-        ],
-    )?;
+    if replace {
+        stage("Verifying every frame for new black frames");
+        let expected = y["nb_read_frames"]
+            .as_str()
+            .ok_or("Missing decoded frame count")?
+            .parse::<usize>()?;
+        black_frames::verify(p, &t.0, o, expected)
+            .map_err(|e| format!("Black-frame check failed. Original kept. {e}"))?;
+        j.note += &format!("Compared {expected} frames. No new black frames.\n");
+    } else {
+        run(
+            0,
+            &[
+                "-xerror", "-i", &t.0, "-map", "0:v", "-map", "0:a?", "-f", "null", "-",
+            ],
+        )?;
+    }
     if !audio {
         stage("Checking final VMAF");
         let mut q = 0.;
@@ -1613,6 +1626,7 @@ extern "system" {
 }
 
 const PDH_FMT_NOCAP100: u32 = 0x8000;
+mod black_frames;
 mod installer;
 mod lab;
 mod library;
