@@ -1,6 +1,54 @@
-# BitWise Video 0.3 • Windows x64
+# BitWise Video
 
-[Download a release](https://github.com/PlasticBuild/BitWise-Video/releases/latest) and extract the Windows ZIP. Review the FFmpeg requirements below and run Install.ps1. The per-user install is under %LOCALAPPDATA%\Programs\BitWise Video. Videos are processed locally. No account is needed. GitHub is contacted for update checks unless disabled. Release signatures are checked inside the app. Windows Authenticode signing is separate and not included. The executable uses existing media tools on this computer.
+**Compress game clips and camera footage on Windows while your PC is idle.** BitWise Video is a lightweight Rust desktop app by [PlasticBuild](https://github.com/PlasticBuild). It compares AV1 and H.265 on samples of your footage, checks the finished MP4, and shows how much smaller your collection gets. Your videos stay on your PC.
+
+[**Download for Windows x64**](https://github.com/PlasticBuild/BitWise-Video/releases/latest) · [Setup](#setup) · [SteelSeries Moments walkthrough](#steelseries-moments-walkthrough) · [Donate on Ko-fi](https://ko-fi.com/plasticbuild)
+
+![Live conversion with source preview, progress, speed, estimated size and verification stages](docs/convert.png)
+
+*These screenshots show the Windows app with illustrated demo clips and sample numbers. Savings depend on your recordings and settings.*
+
+## SteelSeries Moments walkthrough
+
+A recording that looks great during a match can be expensive to keep forever. If your Moments clips are high-bitrate H.264 files, a second encode with AV1 or H.265 may use considerably less space. The MP4 extension alone doesn't tell you the codec or whether conversion is worthwhile. Already compact recordings may be best left alone.
+
+For example, 100 one-minute clips averaging 20 Mbps take up about **15 GB**. If your test exports average 8 Mbps including audio, the same hour and 40 minutes would take about **6 GB**. That's **9 GB smaller**. This is bitrate arithmetic, not a benchmark.
+
+1. **Pick a difficult clip.** Try a Call of Duty firefight with a fast camera turn, smoke, small HUD text and team chat.
+2. **Test both codecs.** In **Convert → Settings**, choose Gameplay or Competitive FPS, Smart video, Copy audio and Keep original. Run **Analyze only** and check the sample scores in History.
+3. **Export one clip.** Use **Add videos**. Check the reticle and text in Compare, then play the full export on your usual device. Check the game, microphone and chat tracks if you record them separately. Re-encoding is lossy, and editing metadata may not survive.
+4. **Process your backlog.** Use **Add folder** for existing recordings. Keep originals until you've verified the results and backed up the footage you care about.
+5. **Automate new highlights.** Add the folder in **Watch folders** and choose its preset. The rule skips existing files. Protection can pause work when a game is running, when CPU or GPU load rises, or while on battery.
+
+![Watch folders assigning different presets to SteelSeries Moments, stream highlights, travel and tutorial folders](docs/folders.png)
+
+## What else can I use it for?
+
+| Collection | Starting preset | What to check |
+| --- | --- | --- |
+| Competitive matches | Competitive FPS | Fast pans, scoreboards and thin crosshairs |
+| Long stream highlights | Livestream | Speech clarity and audio sync after seeking |
+| GoPro and travel footage | Camera or High quality | Water, foliage and motion. Keep the master for editing |
+| Screen recordings | Screen capture | Small fonts, code and cursor movement |
+| A large backlog of casual clips | Storage saver | Compare a representative sample before applying it across the queue |
+
+**See the difference.** Red tracks the cumulative original size and blue tracks the converted files. Hover to inspect any point. The gap measures file-size savings. Keeping originals or sending them to the Recycle Bin still uses disk space.
+
+![Overview showing original and converted gigabytes over 24 example conversions](docs/overview.png)
+
+**Find the clip again.** Library shows completed video exports with filenames, thumbnails and durations. Select one to play, pause, mute or seek. The library points to the output files without making another copy. Moving a file breaks its saved link.
+
+![Library grid with six illustrated video thumbnails, names, lengths and file sizes](docs/library.png)
+
+## Setup
+
+1. Download the **Windows ZIP** from [Releases](https://github.com/PlasticBuild/BitWise-Video/releases/latest), extract it and review the installer. In PowerShell, run `.\Install.ps1` from the extracted directory. Use `.\Install.ps1 -EnableStartup` to start in the tray at sign-in. Desktop and Start menu shortcuts are created for the current user.
+2. **Supply the media tools separately.** Create `%LOCALAPPDATA%\Programs\BitWise Video\tools` and place `ffmpeg.exe`, `ffprobe.exe` and a VMAF-enabled FFmpeg executable named `vmaf.exe` there. If your FFmpeg build includes the libvmaf filter, you can copy that executable under the second name. See [Reinstall and build](#reinstall-and-build) for encoder requirements and fallback locations.
+3. **Optional playback.** Install 64-bit VLC 3 in its default Windows folder for the embedded player. Conversion works without VLC.
+4. Open BitWise Video. Begin with **Keep original**. No account is required. Automatic GitHub update checks can be disabled in About. The built-in updater verifies release signatures. Windows Authenticode signing is separate and isn't included.
+
+**Changing a preset during conversion restarts the active encode** if it hasn't begun committing the output. The footer preset also updates queued videos and new manual jobs. Folder rules have independent presets for incoming files.
+
 
 ## Interface
 
@@ -17,7 +65,7 @@ The updater authenticates the version and executable with the embedded RSA-3072 
 
 ## First conversion
 
-1. In **Convert → Settings**, click the preset tile to cycle through profiles. Choose Gameplay or Competitive FPS for Call of Duty. Leave Smart and Copy audio selected. Start with Keep original.
+1. In **Convert → Settings**, open the preset dropdown. Choose Gameplay or Competitive FPS for Call of Duty. Leave Smart and Copy audio selected. Start with Keep original.
 2. **Analyze only** compares software AV1 and H.265 on samples. Click the History entry for per-codec scores. No permanent video is created. **Studio → Dry run** queues a folder analysis. **Storage report** aggregates the latest passing estimates per file version across the library.
 3. Choose **Add videos** or **Add folder**. Jobs begin automatically when the system is available. Click rows in Job queue to cancel waiting jobs. Pause suspends the active encoder. Skip stops the job.
 4. See History for the result. Exports use .bitwise.AV1.mp4, .bitwise.H265.mp4, .bitwise.NVENC.mp4 or .bitwise.Audio.mp4. An existing export is never overwritten.
@@ -39,7 +87,7 @@ BitWise checks complete decode, frame count, dimensions, duration, audio track c
 
 ## Automation and recovery
 
-- **Watch folders** indexes existing files without converting them. It checks approximately every 15 seconds while available. New or modified files must stay stable for at least 60 seconds and pass an exclusive-open check. Watch completed exports, not a live recording directory. Avoid overlapping rules. Removing a rule does not cancel waiting jobs.
+- **Watch folders** indexes existing files without converting them. It checks approximately every 15 seconds while available. New or modified files must stay stable for at least 60 seconds and pass an exclusive-open check. Choose a folder where recordings are saved after capture. Avoid overlapping rules. Removing a rule does not cancel waiting jobs.
 - **Protection** monitors named applications, CPU, GPU, fullscreen activity, battery and optional idle time. Specify executable names separated by commas. Polling takes approximately three seconds. Fullscreen ChatGPT is exempt from the fullscreen heuristic. CPU and GPU limits still apply. NVIDIA temperature readings use nvidia-smi when available. No CPU temperature sensor is required. Paused processes retain memory.
 - Minimize to tray and click its icon to restore. Closing exits. Automatic startup is optional. On restart, interrupted non-replacement jobs with unchanged sources can requeue. Inspect interrupted replacements manually. After a crash check for partial .bitwise- files before retrying.
 - **Keep original is the default.** Replacement is a separate opt-in confirmation per batch or watch registration. It verifies the new file, publishes a separate export and then moves the original to the Recycle Bin or holds it beside the source under a .bitwise-recovery-…bak name. The verified MP4 receives the base name. If the final rename fails, keep the verified export under its marked name. Use local fixed disks with Recycle Bin support. Back up valuable files independently.

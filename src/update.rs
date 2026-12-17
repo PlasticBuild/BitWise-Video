@@ -287,11 +287,13 @@ pub unsafe fn draw(c: &Canvas) {
     for i in 0..3 {
         c.rect(270 + i * 16, 181 - i * 10, 10, 21 + i * 20, MINT, 9)
     }
-    c.text(340, 137, 650, 30, FG, "BitWise Video", true);
+    c.text(340, 121, 650, 30, FG, "BitWise Video", true);
+    c.text(341, 159, 445, 16, FG, "by PlasticBuild", true);
+    c.button(808, 159, 188, "Donate on Ko-fi  ↗", true, 127);
     c.text(
         341,
-        185,
-        648,
+        192,
+        445,
         16,
         MINT,
         &format!(
@@ -369,6 +371,7 @@ pub fn click(id: i32) -> R<()> {
         122 => toggle()?,
         123 => showfile(&format!("{REPO}/releases")),
         124 => showfile(REPO),
+        127 => showfile("https://ko-fi.com/plasticbuild"),
         125 => {
             Command::new("explorer.exe")
                 .arg("ms-settings:startupapps")

@@ -2596,7 +2596,7 @@ unsafe fn click(h: HWND, id: i32) -> R<()> {
             PAGE = 1;
             SetTimer(h, 1, 500, None);
         }
-        121..=126 => update::click(id)?,
+        121..=127 => update::click(id)?,
         130..=132 => {
             library::control(id, 0);
             if id == 130 {
