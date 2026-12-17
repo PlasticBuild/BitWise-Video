@@ -71,7 +71,7 @@ fn stamp(n: f64) -> String {
     let s = n as u64;
     format!("{:02}:{:02}", s / 60, s % 60)
 }
-fn percent(m: &Meter) -> i32 {
+pub fn percent(m: &Meter) -> i32 {
     ((m.time / m.duration.max(0.001) * 100.).clamp(0., 100.)) as i32
 }
 #[derive(Default)]

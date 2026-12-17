@@ -3383,6 +3383,7 @@ unsafe fn click(h: HWND, id: i32) -> R<()> {
         45 => showfile(&home().to_string_lossy()),
         50 => {
             PAUSE.fetch_xor(true, SeqCst);
+            tray(h, NIM_MODIFY);
         }
         51 => {
             let mut s = state().lock().unwrap();
@@ -3474,17 +3475,105 @@ unsafe fn brand() -> HICON {
         }
     }) as HICON
 }
+const TRAY_TIMER: usize = 8;
+fn tip_part(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in s.chars() {
+        if used + ch.len_utf16() > max - 1 {
+            return out + "…";
+        }
+        used += ch.len_utf16();
+        out.push(if ch.is_control() { ' ' } else { ch });
+    }
+    out
+}
+fn tray_text(s: &State, m: &live::Meter, paused: bool) -> String {
+    let waiting = s.d.jobs.iter().filter(|j| j.status == "Queued").count();
+    let active = s.active.and_then(|i| s.d.jobs.get(i));
+    let mut status = if paused {
+        "Paused".to_string()
+    } else if !s.hold.is_empty() {
+        format!("Waiting · {}", tip_part(&s.hold, 23))
+    } else if active.is_none() {
+        if waiting == 0 {
+            "Idle".into()
+        } else {
+            "Ready".into()
+        }
+    } else if s.stage.is_empty() {
+        "Starting".into()
+    } else {
+        tip_part(&s.stage, 39)
+    };
+    if active.is_some()
+        && m.duration > 0.
+        && (m.frame > 0 || m.time > 0. || s.stage.starts_with("Encoding"))
+    {
+        status = format!("{}% · {}", live::percent(m), status);
+    }
+    let mut text = format!("BitWise Video · {waiting} in queue\n{status}");
+    if let Some(j) = active {
+        text.push('\n');
+        text.push_str(&tip_part(&name(&j.path), 127 - text.encode_utf16().count()));
+    }
+    text
+}
+#[test]
+fn tray_status() {
+    let mut s = State::default();
+    let mut m = live::Meter::default();
+    assert_eq!(tray_text(&s, &m, false), "BitWise Video · 0 in queue\nIdle");
+    let mut j = Job::default();
+    j.status = "Running".into();
+    j.path = "🎞".repeat(100);
+    s.d.jobs.push(j.clone());
+    s.active = Some(0);
+    j.status = "Queued".into();
+    s.d.jobs.push(j.clone());
+    j.status = "Replaced".into();
+    s.d.jobs.push(j);
+    s.stage = "Encoding AV1".into();
+    m.duration = 40.;
+    m.time = 11.;
+    let text = tray_text(&s, &m, false);
+    assert!(text.contains("1 in queue\n27% · Encoding AV1"));
+    assert!(text.ends_with('…') && text.encode_utf16().count() <= 127);
+    assert!(tray_text(&s, &m, true).contains("27% · Paused"));
+    s.hold = "Fullscreen application".into();
+    assert!(tray_text(&s, &m, false).contains("Waiting · Fullscreen application"));
+}
+thread_local! {static LAST_TIP:std::cell::RefCell<String>=Default::default();}
 unsafe fn tray(h: HWND, op: u32) {
     let mut n: NOTIFYICONDATAW = zeroed();
     n.cbSize = std::mem::size_of_val(&n) as _;
     n.hWnd = h;
     n.uID = 1;
-    n.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-    n.uCallbackMessage = WM_APP + 8;
-    n.hIcon = brand();
-    let t = w("BitWise Video");
+    if op == NIM_DELETE {
+        Shell_NotifyIconW(op, &n);
+        return;
+    }
+    let tip = {
+        let s = state().lock().unwrap();
+        let m = live::meter().lock().unwrap();
+        tray_text(&s, &m, PAUSE.load(SeqCst))
+    };
+    if op == NIM_MODIFY && LAST_TIP.with(|last| *last.borrow() == tip) {
+        return;
+    }
+    n.uFlags = NIF_TIP;
+    if op == NIM_ADD {
+        n.uFlags |= NIF_ICON | NIF_MESSAGE;
+        n.uCallbackMessage = WM_APP + 8;
+        n.hIcon = brand();
+    }
+    let t = w(&tip);
     n.szTip[..t.len()].copy_from_slice(&t);
-    Shell_NotifyIconW(op, &n);
+    if Shell_NotifyIconW(op, &n) != 0 {
+        LAST_TIP.with(|last| *last.borrow_mut() = tip);
+    } else if op == NIM_MODIFY {
+        tray(h, NIM_ADD);
+    }
 }
 unsafe fn style_caption(h: HWND) {
     // Immersive dark controls, then Windows 11 caption and text in COLORREF order.
@@ -3522,6 +3611,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
         }
         WM_PAINT => paint(h),
         WM_ERASEBKGND => return 1,
+        WM_TIMER if a == TRAY_TIMER => tray(h, NIM_MODIFY),
         WM_TIMER if a == live::HOVER_TIMER => {
             InvalidateRect(h, null(), 0);
         }
@@ -3777,6 +3867,12 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
                 WM_RBUTTONUP => {
                     let menu = CreatePopupMenu();
                     AppendMenuW(menu, MF_STRING, 1, w("Open BitWise Video").as_ptr());
+                    let label = if PAUSE.load(SeqCst) {
+                        "Resume conversions"
+                    } else {
+                        "Pause conversions"
+                    };
+                    AppendMenuW(menu, MF_STRING, 3, w(label).as_ptr());
                     AppendMenuW(menu, MF_SEPARATOR, 0, null());
                     AppendMenuW(menu, MF_STRING, 2, w("Exit BitWise Video").as_ptr());
                     let mut pt: POINT = zeroed();
@@ -3800,6 +3896,10 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
             if action == 1 {
                 ShowWindow(h, SW_RESTORE);
                 SetForegroundWindow(h);
+            }
+            if action == 3 {
+                let _ = click(h, 50);
+                InvalidateRect(h, null(), 0);
             }
             if action == 2 {
                 let busy = state().lock().unwrap().active.is_some() || studio::TASK.load(SeqCst);
@@ -3895,6 +3995,7 @@ unsafe fn ui() {
         return;
     }
     tray(h, NIM_ADD);
+    SetTimer(h, TRAY_TIMER, 1000, None);
     if std::env::args().any(|x| x == "--live") {
         PAGE = 1
     }
