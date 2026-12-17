@@ -185,7 +185,7 @@ pub unsafe fn picture(c: &Canvas, j: &Job, x: i32, y: i32, width: i32, height: i
             bi.bmiHeader.biBitCount = 24;
             let reg = CreateRoundRectRgn(x, y, x + width + 1, y + height + 1, 14, 14);
             let saved = SaveDC(c.dc);
-            ExtSelectClipRgn(c.dc, reg, RGN_AND);
+            clip_round(c.dc, reg);
             SetStretchBltMode(c.dc, HALFTONE as i32);
             let crop = (216 * width / height).min(384);
             let ch = (384 * height / width).min(216);
@@ -244,6 +244,34 @@ pub unsafe fn gradient(dc: HDC, x: i32, y: i32, a: i32, b: i32, left: u32, right
         },
     );
 }
+// SelectClipRgn takes device coordinates while FrameRgn takes logical ones.
+unsafe fn clip_round(dc: HDC, reg: HRGN) {
+    let mut rect: RECT = zeroed();
+    GetRgnBox(reg, &mut rect);
+    let mut p = [
+        POINT {
+            x: rect.left,
+            y: rect.top,
+        },
+        POINT {
+            x: rect.right,
+            y: rect.bottom,
+        },
+        POINT { x: 0, y: 0 },
+        POINT { x: 14, y: 14 },
+    ];
+    LPtoDP(dc, p.as_mut_ptr(), 4);
+    let clip = CreateRoundRectRgn(
+        p[0].x,
+        p[0].y,
+        p[1].x + 1,
+        p[1].y + 1,
+        p[3].x - p[2].x,
+        p[3].y - p[2].y,
+    );
+    ExtSelectClipRgn(dc, clip, RGN_AND);
+    DeleteObject(clip);
+}
 unsafe fn outline(dc: HDC, reg: HRGN, color: u32) {
     let brush = CreateSolidBrush(rgb(color));
     FrameRgn(dc, reg, brush, 1, 1);
@@ -258,7 +286,7 @@ pub unsafe fn glass(dc: HDC, x: i32, y: i32, a: i32, b: i32, r: i32, col: u32) {
     };
     let reg = CreateRoundRectRgn(x, y, x + a + 1, y + b + 1, r, r);
     let old = SaveDC(dc);
-    ExtSelectClipRgn(dc, reg, RGN_AND);
+    clip_round(dc, reg);
     gradient(dc, x, y, a, b, top, base, true);
     outline(dc, reg, edge);
     gradient(
@@ -294,6 +322,7 @@ pub unsafe fn lift(c: &Canvas, h: HWND) {
     let mut pt = POINT { x: 0, y: 0 };
     GetCursorPos(&mut pt);
     ScreenToClient(h, &mut pt);
+    (pt.x, pt.y) = View::window(h).local(pt.x, pt.y);
     HOVER = lookup(pt.x, pt.y);
     if HOVER < 0 || HOVER == 87 || HOVER == 119 || !EDIT.is_null() {
         return;
@@ -309,7 +338,7 @@ pub unsafe fn lift(c: &Canvas, h: HWND) {
             IntersectClipRect(c.dc, 230, 152, 1030, 598);
         }
         let reg = CreateRoundRectRgn(x, y - 3, r + 1, b - 2, 15, 15);
-        ExtSelectClipRgn(c.dc, reg, RGN_AND);
+        clip_round(c.dc, reg);
         BitBlt(c.dc, x, y - 3, a, d, c.dc, x, y, SRCCOPY);
         outline(c.dc, reg, 0x8ce9da);
         RestoreDC(c.dc, old);
@@ -820,6 +849,7 @@ pub unsafe fn chart(c: &Canvas, h: HWND, d: &Data) {
     let mut pt: POINT = zeroed();
     GetCursorPos(&mut pt);
     ScreenToClient(h, &mut pt);
+    (pt.x, pt.y) = View::window(h).local(pt.x, pt.y);
     let hovering = (l..=l + width).contains(&pt.x) && (t..=bottom).contains(&pt.y);
     let k = if hovering {
         ((pt.x - l) as f64 * n as f64 / width as f64).round() as usize

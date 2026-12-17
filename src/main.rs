@@ -1663,13 +1663,120 @@ fn profile(o: &Opt) -> String {
 fn done(j: &Job) -> bool {
     matches!(j.status.as_str(), "Saved" | "Replaced")
 }
+#[derive(Clone, Copy)]
+struct View {
+    w: i32,
+    h: i32,
+    x: i32,
+    y: i32,
+}
+impl View {
+    fn fit(width: i32, height: i32) -> Self {
+        let scale = (width as f64 / 1060.).min(height as f64 / 690.);
+        let w = ((1060. * scale).round() as i32).max(1);
+        let h = ((690. * scale).round() as i32).max(1);
+        Self {
+            w,
+            h,
+            x: (width - w) / 2,
+            y: (height - h) / 2,
+        }
+    }
+    unsafe fn window(hwnd: HWND) -> Self {
+        let mut r = zeroed();
+        GetClientRect(hwnd, &mut r);
+        Self::fit(r.right, r.bottom)
+    }
+    fn local(self, x: i32, y: i32) -> (i32, i32) {
+        (
+            ((x - self.x) * 1060).div_euclid(self.w),
+            ((y - self.y) * 690).div_euclid(self.h),
+        )
+    }
+}
+#[test]
+fn scaled_input() {
+    for (w, h) in [
+        (820, 540),
+        (1060, 690),
+        (1920, 1080),
+        (900, 1200),
+        (3440, 1440),
+    ] {
+        let v = View::fit(w, h);
+        assert!(v.x >= 0 && v.y >= 0 && v.w <= w && v.h <= h);
+        assert_eq!(v.local(v.x, v.y), (0, 0));
+        assert_eq!(v.local(v.x + v.w, v.y + v.h), (1060, 690));
+        let (x, y) = v.local(w / 2, h / 2);
+        assert!((x - 530).abs() <= 1 && (y - 345).abs() <= 1);
+    }
+}
+static mut EDIT_FONT: HFONT = null_mut();
+unsafe fn position_editor(h: HWND) {
+    if EDIT.is_null() {
+        return;
+    }
+    let (x, y, width) = editor_bounds(FIELD);
+    let v = View::window(h);
+    MoveWindow(
+        EDIT,
+        v.x + x * v.w / 1060,
+        v.y + y * v.h / 690,
+        width * v.w / 1060,
+        32 * v.h / 690,
+        1,
+    );
+    let font = CreateFontW(
+        -((17 * v.h / 690).max(10)),
+        0,
+        0,
+        0,
+        400,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        5,
+        0,
+        w("Segoe UI").as_ptr(),
+    );
+    if !font.is_null() {
+        SendMessageW(EDIT, WM_SETFONT, font as usize, 1);
+        if !EDIT_FONT.is_null() {
+            DeleteObject(EDIT_FONT);
+        }
+        EDIT_FONT = font;
+    }
+}
 unsafe fn paint(h: HWND) {
     HITS.with(|m| m.borrow_mut().clear());
     let mut ps = zeroed();
     let dc = BeginPaint(h, &mut ps);
     let mem = CreateCompatibleDC(dc);
-    let bmp = CreateCompatibleBitmap(dc, 1060, 690);
+    let mut client: RECT = zeroed();
+    GetClientRect(h, &mut client);
+    let (cw, ch) = (client.right.max(1), client.bottom.max(1));
+    let v = View::fit(cw, ch);
+    let bmp = CreateCompatibleBitmap(dc, cw, ch);
     let old = SelectObject(mem, bmp);
+    let saved = SaveDC(mem);
+    live::gradient(mem, 0, 0, cw, ch, 0x152e40, 0x101320, true);
+    live::gradient(
+        mem,
+        0,
+        0,
+        v.x + 205 * v.w / 1060,
+        ch,
+        0x152539,
+        0x0c1422,
+        true,
+    );
+    SetMapMode(mem, MM_ANISOTROPIC);
+    SetWindowExtEx(mem, 1060, 690, null_mut());
+    SetViewportExtEx(mem, v.w, v.h, null_mut());
+    SetViewportOrgEx(mem, v.x, v.y, null_mut());
     SetBkMode(mem, TRANSPARENT as _);
     let c = Canvas { dc: mem };
     let s = state().lock().unwrap();
@@ -1699,7 +1806,15 @@ unsafe fn paint(h: HWND) {
     }
     c.text(25, 590, 160, 12, DIM, "LOCAL PROCESSING", true);
     c.text(25, 617, 160, 14, FG, &format!("{} waiting", pending), false);
-    c.text(25, 642, 170, 12, DIM, concat!("BitWise Video   /   ", env!("CARGO_PKG_VERSION")), false);
+    c.text(
+        25,
+        642,
+        170,
+        12,
+        DIM,
+        concat!("BitWise Video   /   ", env!("CARGO_PKG_VERSION")),
+        false,
+    );
     c.text(238, 20, 580, 30, FG, TABS[PAGE as usize], true);
     c.text(
         239,
@@ -1709,7 +1824,7 @@ unsafe fn paint(h: HWND) {
         DIM,
         [
             "Lifetime conversion totals on this computer",
-            if live::SETTINGS{"Click tiles to adjust new jobs. Running jobs keep their settings."}else{"Live source preview and encoding progress. Verification follows encoding."},
+            if live::SETTINGS{"Settings apply to new jobs. Apply a preset to waiting videos below."}else{"Live source preview and encoding progress. Verification follows encoding."},
             "Scroll through upcoming videos. Select the running clip to see live progress.",
             "Rules use a snapshot of your conversion settings. Existing files are ignored.",
             "Select an entry for verification results and comparison scores.",
@@ -1814,13 +1929,34 @@ unsafe fn paint(h: HWND) {
             791,
             14,
             DIM,
-            "Smart tests AV1 and H.265. Audio-only exports keep the source. Outputs use MP4.",
+            "Apply to queue changes preset, rate, CRF and VMAF only. Current clip and watch rules stay unchanged.",
             false,
         );
         c.button(238, 538, 143, "Add videos", true, 10);
         c.button(392, 538, 142, "Add folder", false, 11);
         c.button(545, 538, 155, "Analyze only", false, 12);
-        c.button(711, 538, 158, "Audio only", false, 13);
+        c.button(711, 538, 120, "Audio only", false, 13);
+        let n = d.jobs.iter().filter(|j| needs_preset(j, o)).count();
+        if n > 0 {
+            c.button(842, 538, 183, &format!("Apply to queue ({n})"), true, 116);
+        } else {
+            c.text(
+                848,
+                544,
+                177,
+                14,
+                MINT,
+                if d.jobs
+                    .iter()
+                    .any(|j| j.action == "Convert" && j.status == "Queued")
+                {
+                    "Queue matches preset"
+                } else {
+                    "No waiting videos"
+                },
+                true,
+            );
+        }
     } else if PAGE == 5 {
         for (i, (title, val)) in [
             ("CPU limit", format!("{}%", d.cpu)),
@@ -1976,20 +2112,21 @@ unsafe fn paint(h: HWND) {
     c.button(921, 623, 91, "Skip", false, 51);
     drop(s);
     live::lift(&c, h);
+    RestoreDC(mem, saved);
     if cfg!(debug_assertions) && std::env::args().any(|x| x == "--render") {
         SelectObject(mem, old);
         let mut info: BITMAPINFO = zeroed();
         info.bmiHeader.biSize = 40;
-        info.bmiHeader.biWidth = 1060;
-        info.bmiHeader.biHeight = 690;
+        info.bmiHeader.biWidth = cw;
+        info.bmiHeader.biHeight = ch;
         info.bmiHeader.biPlanes = 1;
         info.bmiHeader.biBitCount = 32;
-        let mut pix = vec![0u8; 1060 * 690 * 4];
+        let mut pix = vec![0u8; (cw * ch * 4) as usize];
         GetDIBits(
             mem,
             bmp,
             0,
-            690,
+            ch as u32,
             pix.as_mut_ptr() as _,
             &mut info,
             DIB_RGB_COLORS,
@@ -2006,7 +2143,7 @@ unsafe fn paint(h: HWND) {
         let _ = fs::write(format!("page{}.bmp", PAGE as i32), b);
         SelectObject(mem, bmp);
     }
-    BitBlt(dc, 0, 0, 1060, 690, mem, 0, 0, SRCCOPY);
+    BitBlt(dc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
     SelectObject(mem, old);
     DeleteObject(bmp);
     DeleteDC(mem);
@@ -2051,13 +2188,19 @@ unsafe fn pick(h: HWND, folder: bool) -> R<Vec<String>> {
 }
 unsafe fn edit(h: HWND, id: i32, val: &str) {
     FIELD = id;
-    let (x, y, width) = if id >= 90 {
+    create_editor(h, val);
+}
+fn editor_bounds(id: i32) -> (i32, i32, i32) {
+    if id >= 90 {
         (248, 144 + (id - 90) * 86, 710)
     } else if id < 40 {
         (248 + ((id - 20) % 3) * 266, 132 + ((id - 20) / 3) * 87, 232)
     } else {
         (248, 141 + (id - 40) * 90, 742)
-    };
+    }
+}
+unsafe fn create_editor(h: HWND, val: &str) {
+    let (x, y, width) = editor_bounds(FIELD);
     EDIT = CreateWindowExW(
         WS_EX_CLIENTEDGE,
         w("EDIT").as_ptr(),
@@ -2072,6 +2215,7 @@ unsafe fn edit(h: HWND, id: i32, val: &str) {
         null_mut(),
         null(),
     );
+    position_editor(h);
     SetFocus(EDIT);
     SendMessageW(EDIT, 0xb1, 0, -1);
 }
@@ -2079,6 +2223,10 @@ unsafe fn apply(h: HWND, cancel: bool) {
     let mut text = [0; 1024];
     GetWindowTextW(EDIT, text.as_mut_ptr(), 1024);
     DestroyWindow(EDIT);
+    if !EDIT_FONT.is_null() {
+        DeleteObject(EDIT_FONT);
+        EDIT_FONT = null_mut();
+    }
     EDIT = null_mut();
     if cancel {
         return;
@@ -2114,6 +2262,60 @@ unsafe fn apply(h: HWND, cancel: bool) {
 }
 fn showfile(p: &str) {
     let _ = Command::new("explorer.exe").arg(p).spawn();
+}
+fn needs_preset(j: &Job, o: &Opt) -> bool {
+    j.status == "Queued"
+        && j.action == "Convert"
+        && (j.opt.profile, j.opt.rate, j.opt.quality, j.opt.crf)
+            != (o.profile, o.rate, o.quality, o.crf)
+}
+fn apply_preset(jobs: &mut [Job], o: &Opt) {
+    for j in jobs.iter_mut().filter(|j| needs_preset(j, o)) {
+        j.opt.profile = o.profile;
+        j.opt.rate = o.rate;
+        j.opt.quality = o.quality;
+        j.opt.crf = o.crf;
+    }
+}
+#[test]
+fn preset_changes_waiting_conversions_only() {
+    let mut jobs: Vec<_> = [
+        ("Queued", "Convert"),
+        ("Running", "Convert"),
+        ("Replaced", "Convert"),
+        ("Queued", "Audio"),
+        ("Queued", "Analyze"),
+    ]
+    .into_iter()
+    .map(|(status, action)| Job {
+        status: status.into(),
+        action: action.into(),
+        opt: Opt {
+            codec: 1,
+            recycle: true,
+            retain: 7,
+            crf: 19,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .collect();
+    let o = Opt {
+        profile: 4,
+        rate: 4400,
+        quality: 88,
+        ..Default::default()
+    };
+    apply_preset(&mut jobs, &o);
+    assert!(!needs_preset(&jobs[0], &o));
+    let a = &jobs[0].opt;
+    assert_eq!(
+        (a.profile, a.rate, a.quality, a.crf, a.codec, a.recycle, a.retain),
+        (4, 4400, 88, 0, 1, true, 7)
+    );
+    assert!(jobs[1..]
+        .iter()
+        .all(|j| j.opt.profile == 0 && j.opt.crf == 19));
 }
 unsafe fn click(h: HWND, id: i32) -> R<()> {
     let o = state().lock().unwrap().d.opt.clone();
@@ -2155,6 +2357,14 @@ unsafe fn click(h: HWND, id: i32) -> R<()> {
             let mut s = state().lock().unwrap();
             s.d.list_view = live::LIST;
             save(&mut s);
+        }
+        116 => {
+            let mut s = state().lock().unwrap();
+            apply_preset(&mut s.d.jobs, &o);
+            save(&mut s);
+            if !s.error.is_empty() {
+                return Err(s.error.clone().into());
+            }
         }
         112 => live::TOP = 0,
         113 | 115 => {
@@ -2444,12 +2654,21 @@ unsafe fn tray(h: HWND, op: u32) {
 unsafe fn style_caption(h: HWND) {
     // Immersive dark controls, then Windows 11 caption and text in COLORREF order.
     for (attr, value) in [(20, 1), (35, 0x402e15), (36, 0xffffff)] {
-        windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(h, attr, (&value as *const i32).cast(), 4);
+        windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(
+            h,
+            attr,
+            (&value as *const i32).cast(),
+            4,
+        );
     }
 }
 
 unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
     match m {
+        WM_GETMINMAXINFO => {
+            let info = &mut *(b as *mut MINMAXINFO);
+            info.ptMinTrackSize = POINT { x: 840, y: 575 };
+        }
         WM_PAINT => paint(h),
         WM_ERASEBKGND => return 1,
         WM_TIMER => {
@@ -2486,7 +2705,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
             InvalidateRect(h, null(), 0);
         }
         WM_LBUTTONDOWN if PAGE == 2 => {
-            let (x, y) = (b as i32 & 65535, (b as i32 >> 16) & 65535);
+            let (x, y) = View::window(h).local(b as i16 as i32, (b >> 16) as i16 as i32);
             if live::lookup(x, y) == 119 {
                 live::DRAG = true;
                 SetCapture(h);
@@ -2501,7 +2720,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
                 ReleaseCapture();
                 return 0;
             }
-            let (x, y) = (b as i32 & 65535, (b as i32 >> 16) & 65535);
+            let (x, y) = View::window(h).local(b as i16 as i32, (b >> 16) as i16 as i32);
             if !EDIT.is_null() {
                 apply(h, false)
             }
@@ -2526,7 +2745,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
             InvalidateRect(h, null(), 0);
         }
         WM_MOUSEMOVE => {
-            let (mx, my) = (b as i32 & 65535, (b as i32 >> 16) as i16 as i32);
+            let (mx, my) = View::window(h).local(b as i16 as i32, (b >> 16) as i16 as i32);
             if live::DRAG {
                 live::scroll(my);
                 InvalidateRect(h, null(), 0);
@@ -2543,9 +2762,9 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
             };
             TrackMouseEvent(&mut ev);
             if PAGE == 7 && a & 1 != 0 {
-                studio::split(b as i32 & 65535)
+                studio::split(mx)
             }
-            let (x, y) = (b as i32 & 65535, (b as i32 >> 16) & 65535);
+            let (x, y) = View::window(h).local(b as i16 as i32, (b >> 16) as i16 as i32);
             if HITS.with(|m| {
                 m.borrow()
                     .iter()
@@ -2556,6 +2775,10 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
         }
         WM_SIZE if a == SIZE_MINIMIZED as usize => {
             ShowWindow(h, SW_HIDE);
+        }
+        WM_SIZE => {
+            position_editor(h);
+            InvalidateRect(h, null(), 0);
         }
         x if x == WM_APP + 8 => {
             if b as u32 == WM_LBUTTONUP || b as u32 == WM_RBUTTONUP {
@@ -2609,7 +2832,7 @@ unsafe fn ui() {
     wc.hIcon = brand();
     wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
     RegisterClassW(&wc);
-    let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+    let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
     let mut r = RECT {
         left: 0,
         top: 0,
@@ -2637,6 +2860,9 @@ unsafe fn ui() {
     style_caption(h);
     live::LIST = state().lock().unwrap().d.list_view;
     if cfg!(debug_assertions) && std::env::args().any(|x| x == "--render") {
+        if let (Ok(a), Ok(b)) = (std::env::var("BW_WIDTH"), std::env::var("BW_HEIGHT")) {
+            MoveWindow(h, 0, 0, a.parse().unwrap(), b.parse().unwrap(), 0);
+        }
         for i in 0..10 {
             PAGE = i;
             paint(h)
