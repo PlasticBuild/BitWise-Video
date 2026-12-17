@@ -1,4 +1,3 @@
-#![windows_subsystem = "windows"]
 use sha2::{Digest, Sha256};
 use std::{
     env, fs, io,
@@ -13,9 +12,9 @@ use windows::core::{Interface, PCWSTR};
 use windows::Win32::{System::Com::*, UI::Shell::*};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 type R<T> = Result<T, Box<dyn std::error::Error>>;
-const APP: &[u8] = include_bytes!("../../BitWiseVideo.exe");
-const ICON: &[u8] = include_bytes!("../../BitWise.ico");
-const GUIDE: &[u8] = include_bytes!("../../README.md");
+
+const ICON: &[u8] = include_bytes!("../BitWise.ico");
+const GUIDE: &[u8] = include_bytes!("../README.md");
 const FF: (&str, &str, &str) = (
     "ffmpeg-9.1-full_build-shared",
     "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-full_build-shared.zip",
@@ -146,6 +145,37 @@ unsafe fn link(root: &Path, dir: &Path) -> R<()> {
         .Save(PCWSTR(wide(&dest).as_ptr()), true)?;
     Ok(())
 }
+// Include non-default installation directories registered by Windows applications.
+fn registered_dirs(key: &str, field: &str) -> Vec<PathBuf> {
+    use windows_sys::Win32::System::Registry::*;
+    let mut dirs = Vec::new();
+    for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        let mut buf = vec![0u16; 32768];
+        let mut len = (buf.len() * 2) as u32;
+        let status = unsafe {
+            RegGetValueW(
+                hive,
+                w(key).as_ptr(),
+                w(field).as_ptr(),
+                RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut len,
+            )
+        };
+        if status != 0 {
+            continue;
+        }
+        let value =
+            String::from_utf16_lossy(&buf[..buf.iter().position(|v| *v == 0).unwrap_or(buf.len())]);
+        for p in env::split_paths(&value) {
+            if p.is_absolute() && !p.to_string_lossy().starts_with("\\\\") {
+                dirs.push(p)
+            }
+        }
+    }
+    dirs
+}
 fn install(root: &Path, test: bool, notify: impl Fn(&str)) -> R<()> {
     fs::create_dir_all(root)?;
     let app = root.join("BitWiseVideo.exe");
@@ -159,10 +189,38 @@ fn install(root: &Path, test: bool, notify: impl Fn(&str)) -> R<()> {
     }
     let mut paths = vec![root.join(FF.0).join("bin"), root.join("tools")];
     let mut players = vec![root.join(VLC.0)];
+    if let Ok(saved) = fs::read_to_string(root.join("media-paths.txt")) {
+        let mut dirs = saved.lines().map(PathBuf::from);
+        if let Some(d) = dirs.next().filter(|p| p.is_absolute()) {
+            paths.push(d)
+        }
+        if let Some(d) = dirs.next().filter(|p| p.is_absolute()) {
+            players.push(d)
+        }
+    }
     if !test {
         let pf = PathBuf::from(env::var_os("ProgramFiles").ok_or("Program Files unavailable")?);
         paths.extend([pf.join("ffmpeg/bin"), PathBuf::from(r"C:\ffmpeg\bin")]);
+        paths.push(pf.join("Lian-Li/L-Connect 3/x64"));
         players.push(pf.join("VideoLAN/VLC"));
+        players.extend(registered_dirs(r"SOFTWARE\VideoLAN\VLC", "InstallDir"));
+        players.extend(registered_dirs(
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\vlc.exe",
+            "Path",
+        ));
+        paths.extend(registered_dirs(
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\ffmpeg.exe",
+            "Path",
+        ));
+        if let Some(base) = env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            paths.push(base.join("Microsoft/WinGet/Links"));
+            paths.push(base.join("Programs/ffmpeg/bin"));
+            players.push(base.join("Programs/VideoLAN/VLC"));
+        }
+        if let Some(user) = env::var_os("USERPROFILE").map(PathBuf::from) {
+            paths.push(user.join("scoop/apps/ffmpeg/current/bin"));
+            players.push(user.join("scoop/apps/vlc/current"));
+        }
         let dirs = env::split_paths(&env::var_os("PATH").unwrap_or_default())
             .filter(|p| p.is_absolute() && !p.to_string_lossy().starts_with("\\\\"))
             .collect::<Vec<_>>();
@@ -171,22 +229,31 @@ fn install(root: &Path, test: bool, notify: impl Fn(&str)) -> R<()> {
     }
     notify("Checking installed video tools…");
     let ff = if let Some(dir) = paths.into_iter().find(|p| tools(p)) {
+        notify("Compatible FFmpeg and FFprobe found");
         dir
     } else {
+        if test {
+            return Err("No compatible FFmpeg in test folder".into());
+        }
         notify("Downloading and verifying FFmpeg (105 MB)…");
         fetch(root, FF)?.join("bin")
     };
     let player = if let Some(dir) = players.into_iter().find(|p| vlc(p)) {
+        notify("Compatible VLC found");
         dir
     } else {
+        if test {
+            return Err("No compatible VLC in test folder".into());
+        }
         notify("Downloading and verifying VLC (80 MB)…");
         fetch(root, VLC)?
     };
     notify("Installing BitWise Video and shortcuts…");
+    let app_data = fs::read(env::current_exe()?)?;
     for (file, data) in [
         ("BitWise.ico", ICON),
         ("README.md", GUIDE),
-        ("BitWiseVideo.exe", APP),
+        ("BitWiseVideo.exe", app_data.as_slice()),
     ] {
         let dest = root.join(file);
         let tmp = root.join(format!("{file}.{}.tmp", std::process::id()));
@@ -224,17 +291,38 @@ fn install(root: &Path, test: bool, notify: impl Fn(&str)) -> R<()> {
     Ok(())
 }
 
-fn main() {
+fn in_install_dir(exe: &Path, base: &Path) -> bool {
+    let target = base.join("Programs/BitWise Video/BitWiseVideo.exe");
+    exe.as_os_str().eq_ignore_ascii_case(target.as_os_str())
+        || matches!((exe.canonicalize(),target.canonicalize()),(Ok(a),Ok(b)) if a==b)
+}
+pub fn handle_launch() -> bool {
+    if env::args_os().len() != 1 {
+        return false;
+    }
+    let (Ok(exe), Some(base)) = (env::current_exe(), env::var_os("LOCALAPPDATA")) else {
+        return false;
+    };
+    if in_install_dir(&exe, Path::new(&base)) {
+        return false;
+    }
+    run_setup();
+    true
+}
+#[test]
+fn launch_modes() {
+    let dir = Path::new(r"C:\Example\AppData\Local");
+    assert!(in_install_dir(
+        &dir.join("Programs/BitWise Video/BitWiseVideo.exe"),
+        dir
+    ));
+    assert!(!in_install_dir(
+        &dir.join("Downloads/BitWiseVideo.exe"),
+        dir
+    ));
+}
+fn run_setup() {
     unsafe {
-        if cfg!(debug_assertions) && env::args().any(|x| x == "--sandbox") {
-            let dir = env::current_dir().unwrap().join("sandbox");
-            let r = install(&dir, true, |s| println!("{s}"));
-            fs::write("setup-result.txt", format!("{r:?}")).unwrap();
-            if r.is_err() {
-                std::process::exit(1)
-            }
-            return;
-        }
         let title = w("BitWise Video Setup");
         let ask =
             |s: &str, flags: u32| MessageBoxW(null_mut(), w(s).as_ptr(), title.as_ptr(), flags);
@@ -296,4 +384,42 @@ fn main() {
             }
         }
     }
+}
+
+#[test]
+#[ignore = "uses installed FFmpeg and VLC for an isolated self-install"]
+fn install_existing_tools() {
+    let temp = env::temp_dir().join(format!(
+        "bw-installer-{}-{}",
+        std::process::id(),
+        super::now()
+    ));
+    fs::create_dir(&temp).unwrap();
+    let root = temp.join("Programs/BitWise Video");
+    fs::create_dir_all(&root).unwrap();
+    let ff = env::var("BITWISE_FF_DIR").unwrap();
+    let vlcdir = env::var("BITWISE_VLC_DIR").unwrap();
+    assert!(tools(Path::new(&ff)));
+    assert!(vlc(Path::new(&vlcdir)));
+    fs::write(root.join("media-paths.txt"), format!("{ff}\n{vlcdir}")).unwrap();
+    install(&root, true, |s| assert!(!s.contains("Downloading"))).unwrap();
+    let bin = root.join("BitWiseVideo.exe");
+    assert!(in_install_dir(&bin, &temp));
+    assert_eq!(
+        fs::read(&bin).unwrap(),
+        fs::read(env::current_exe().unwrap()).unwrap()
+    );
+    assert!(root.join("BitWise Video.lnk").is_file());
+    for name in [
+        "BitWiseVideo.exe",
+        "BitWise Video.lnk",
+        "BitWise.ico",
+        "media-paths.txt",
+        "README.md",
+    ] {
+        fs::remove_file(root.join(name)).unwrap();
+    }
+    fs::remove_dir(root).unwrap();
+    fs::remove_dir(temp.join("Programs")).unwrap();
+    fs::remove_dir(temp).unwrap();
 }

@@ -1611,6 +1611,7 @@ extern "system" {
 }
 
 const PDH_FMT_NOCAP100: u32 = 0x8000;
+mod installer;
 mod lab;
 mod library;
 mod live;
@@ -1623,6 +1624,9 @@ use windows_sys::Win32::UI::HiDpi::{
 fn main() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    if installer::handle_launch() {
+        return;
     }
     update::startup();
     if std::env::args().any(|x| x == "--verify-release") {

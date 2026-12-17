@@ -2,9 +2,11 @@
 
 **Compress game clips and camera footage on Windows while your PC is idle.** BitWise Video is a lightweight Rust desktop app by [PlasticBuild](https://github.com/PlasticBuild). It compares AV1 and H.265 on samples of your footage, checks the finished MP4, and shows how much smaller your collection gets. Your videos stay on your PC.
 
-[**Download for Windows x64**](https://github.com/PlasticBuild/BitWise-Video/releases/latest) · [Setup](#setup) · [SteelSeries Moments walkthrough](#steelseries-moments-walkthrough) · [Donate on Ko-fi](https://ko-fi.com/plasticbuild)
+[**Download BitWiseVideo.exe for Windows x64**](https://github.com/PlasticBuild/BitWise-Video/releases/latest/download/BitWiseVideo.exe) · [Setup](#setup) · [SteelSeries Moments walkthrough](#steelseries-moments-walkthrough) · [Donate on Ko-fi](https://ko-fi.com/plasticbuild)
 
-**New in [0.4.0](https://github.com/PlasticBuild/BitWise-Video/releases/tag/v0.4.0)** · See how long the current clip and the full queue should take. Compare a steady final size range with bytes written so far. [Test your PC’s encoders](#choosing-an-encoder-on-your-pc) or [set a RAM target](#memory-and-time-estimates).
+**[0.4.1](https://github.com/PlasticBuild/BitWise-Video/releases/tag/v0.4.1) · One download**
+
+Run **BitWiseVideo.exe** to install the app. Setup reuses compatible tools already on your PC and downloads only what’s missing.  See how long the current clip and the full queue should take. Compare a steady final size range with bytes written so far. [Test your PC’s encoders](#choosing-an-encoder-on-your-pc) or [set a RAM target](#memory-and-time-estimates).
 
 ![Live conversion with clip and queue time estimates, predicted size range and verification stages](docs/convert.png)
 
@@ -44,10 +46,10 @@ For example, 100 one-minute clips averaging 20 Mbps take up about **15 GB**. If 
 
 ## Setup
 
-1. [Download BitWiseVideoSetup.exe](https://github.com/PlasticBuild/BitWise-Video/releases/latest/download/BitWiseVideoSetup.exe) on Windows 10 or 11 x64. Run it and confirm installation for your account. No administrator access is required. The executable does not carry a Windows Authenticode signature.
-2. Setup checks common locations and PATH for compatible tools. If needed, it downloads [FFmpeg with VMAF](https://github.com/GyanD/codexffmpeg/releases/tag/9.1) and [VLC 3 x64](https://download.videolan.org/pub/videolan/vlc/3.0.23/win64/) over HTTPS, checks SHA-256 and extracts private copies alongside BitWise. Allow up to 185 MB of downloads. Setup uses Windows curl and tar. Your system player and file associations stay unchanged.
+1. [Download BitWiseVideo.exe](https://github.com/PlasticBuild/BitWise-Video/releases/latest/download/BitWiseVideo.exe) on Windows 10 or 11 x64. Run it and confirm installation for your account. No administrator access is required. The executable does not carry a Windows Authenticode signature.
+2. Setup checks saved locations, common installation folders, Windows app registrations and PATH for compatible tools. If needed, it downloads [FFmpeg with VMAF](https://github.com/GyanD/codexffmpeg/releases/tag/9.1) and [VLC 3 x64](https://download.videolan.org/pub/videolan/vlc/3.0.23/win64/) over HTTPS, checks SHA-256 and extracts private copies alongside BitWise. Allow up to 185 MB of downloads. Setup uses Windows curl and tar. Your system player and file associations stay unchanged.
 3. Launch from Setup, the Desktop or the Start menu. Start with **Keep original**. No account is required. Disable automatic GitHub checks in About if desired. App updates replace the executable only. Run the latest installer to refresh the private tools.
-4. The Windows ZIP is a manual alternative. It includes the legacy PowerShell installer and requires separately supplied media tools.
+4. The `.sig` file is for the built-in updater. You only need **BitWiseVideo.exe**.
 
 **Resize the workspace.** The sidebar stays open at 1,060 logical pixels or wider. In a narrow window, the icons stay clickable. Hover over the sidebar for 250 ms or click the F9 button below the logo to open the full menu until the pointer leaves. F9 also works on the keyboard. Click the logo to open About. The queue and Library show more columns and rows when space allows.
 
@@ -77,7 +79,7 @@ For example, 100 one-minute clips averaging 20 Mbps take up about **15 GB**. If 
 - **Convert → Live** shows a sampled source image, frame number, encoder throughput, media time, speed, estimated clip and queue times, bytes written and progress. Analysis and verification are separate stages. A completed encode still has to pass verification before replacement.
 - **Job queue** displays actual video thumbnails loaded on demand. Select Grid for responsive columns or List for compact rows. Scroll using the mouse wheel, trackpad or scrollbar. Home, End, Page Up and Page Down also work. Select the running job for live details. In the full sidebar, select **Local processing** to open the running conversion or the queue when idle. Select **by PlasticBuild** to visit the author’s GitHub profile.
 - **Overview** shows cumulative source and output sizes. It includes successful exports, even when copies are kept. Hover over the chart to compare the same number of videos.
-- **About** opens the latest release, source and Windows Startup Apps. Enable login launch with Install.ps1 -EnableStartup or add a shortcut with the --tray argument to shell:startup. Use Windows Settings → Apps → Startup to disable it.
+- **About** opens the latest release, source and Windows Startup Apps. To enable login launch, add a shortcut with the --tray argument to shell:startup. Use Windows Settings → Apps → Startup to disable it.
 
 ### Choosing an encoder on your PC
 
@@ -103,7 +105,7 @@ The live size counter shows bytes already written. The separate final size range
 
 Automatic checks are enabled by default. Choose **Update** to download and verify the release, or **Dismiss** to skip that version. **Never show again** disables future automatic prompts when you select either button. In About, select **Update prompts: Off** to enable prompts again, clear the dismissal and check immediately. Manual checks remain available. Turn them off in About or use Check for updates. The app contacts the GitHub Releases API at most once per day after a successful check. A failed check may retry in 30 minutes. Only stable vMAJOR.MINOR.PATCH releases newer than the running app qualify. GitHub receives normal network request metadata, never local filenames, usage counts, settings or media.
 
-The updater authenticates the version and executable with the embedded RSA-3072 public key before staging or launching an update. It waits for the active conversion to end, persists the queue and restarts. The previous executable is retained as BitWiseVideo.previous. Approved updates replace the executable only. The installer ZIP includes the updated guide and icon. Rebuilds and forks need their own release location and signing key to publish automatic updates.
+The updater authenticates the version and executable with the embedded RSA-3072 public key before staging or launching an update. It waits for the active conversion to end, persists the queue and restarts. The previous executable is retained as BitWiseVideo.previous. Approved updates replace the executable only. The same executable contains the installer, guide and icon. Rebuilds and forks need their own release location and signing key to publish automatic updates.
 
 ## First conversion
 
@@ -145,11 +147,11 @@ History, settings and reports are local under %LOCALAPPDATA%\BitWise Video. Exit
 
 ## Reinstall and build
 
-Install.ps1 copies the program, icon and guide into the current user's Programs directory and creates Desktop and Start Menu shortcuts. Close the app before updating. No administrator privileges are required.
+To reinstall, exit BitWise from the tray and run the downloaded **BitWiseVideo.exe**. It installs a copy of itself under `%LOCALAPPDATA%\Programs\BitWise Video`, adds Desktop and Start menu shortcuts, and leaves conversion history and settings in place. The installed copy opens the app.
 
 Fallback locations are ffmpeg.exe and ffprobe.exe under C:\Program Files\Lian-Li\L-Connect 3\x64 and FFmpeg with VMAF under C:\Program Files\File Converter. Updates to those programs may affect BitWise. For a portable setup supply trusted ffmpeg.exe, ffprobe.exe and a VMAF-enabled FFmpeg named vmaf.exe under tools beside the installed executable. Encoding needs libsvtav1, libx265, libopus, AAC and optional hardware encoders for the installed GPU. No third-party media binaries are redistributed.
 
-Build with stable Rust on Windows x64 using `cargo build --release --locked`. Copy the compiled BitWiseVideo.exe beside Cargo.toml, then build the installer using `cargo build --manifest-path setup/Cargo.toml --release --locked`. The installer embeds the executable, icon and guide. Run cargo test --locked for unit tests including a disposable text-file recycling test. After exiting the app from the tray, BitWiseVideo.exe --check runs synthetic conversions and a benchmark, writing check.txt under the data folder. The test can defer for game or resource protection. It uses deliberately permissive quality thresholds to test code paths. These are not recommended library settings.
+Build with stable Rust on Windows x64 using `cargo build --release --locked`. The resulting `target\release\BitWiseVideo.exe` is the complete installer and application. Run cargo test --locked for unit tests including a disposable text-file recycling test. After exiting the app from the tray, BitWiseVideo.exe --check runs synthetic conversions and a benchmark, writing check.txt under the data folder. The test can defer for game or resource protection. It uses deliberately permissive quality thresholds to test code paths. These are not recommended library settings.
 
 
 
