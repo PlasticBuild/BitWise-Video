@@ -2560,7 +2560,7 @@ unsafe fn paint(h: HWND) {
             o.quality.to_string(),
             AUDIO[o.audio].into(),
             o.arate.to_string(),
-            ["Fast", "Balanced", "Quality"][o.speed].into(),
+            SPEEDS[o.speed].into(),
             format!("{}%", o.min),
             format!("{} bit", o.depth),
             o.samples.to_string(),
@@ -2700,7 +2700,15 @@ unsafe fn paint(h: HWND) {
         let history = PAGE == 4;
         if rules {
             c.button(238, 106, 175, "+   Watch folder", true, 14);
-            c.text(425, 111, 596, 14, MINT, &profile(o), true)
+            c.text(
+                425,
+                111,
+                596,
+                14,
+                MINT,
+                "Preset and encoder speed apply to new videos in each folder.",
+                true,
+            )
         } else if history {
             c.button(238, 106, 172, "Export results", false, 15);
             c.button(424, 106, 160, "Recycle Bin", false, 16);
@@ -2743,15 +2751,23 @@ unsafe fn paint(h: HWND) {
             c.rect(238, y, 787, 56, PANEL, 12);
             if rules {
                 let r = &d.rules[i];
-                c.text(252, y + 1, 366, 15, FG, &r.path, true);
-                c.text(252, y + 25, 366, 13, DIM, &profile(&r.opt), false);
+                c.text(252, y + 1, 250, 15, FG, &name(&r.path), true);
+                c.text(252, y + 25, 250, 13, DIM, &r.path, false);
                 c.button(
-                    624,
+                    508,
                     y + 8,
-                    186,
+                    169,
                     &format!("{}  ▾", PROFILES[r.opt.profile]),
                     false,
                     5000 + i as i32,
+                );
+                c.button(
+                    686,
+                    y + 8,
+                    124,
+                    &format!("{}  ▾", SPEEDS[r.opt.speed]),
+                    false,
+                    4_000_000 + i as i32,
                 );
                 c.button(
                     820,
@@ -3313,6 +3329,112 @@ fn restart_gate() {
     assert_eq!(s.d.jobs[0].opt.rate, 4400);
     assert!(!update_batch(&mut s, &o));
 }
+const SPEEDS: [&str; 3] = ["Fast", "Balanced", "Quality"];
+fn waiting(j: &Job) -> bool {
+    j.status == "Queued" && j.action == "Convert"
+}
+fn set_speed(d: &mut Data, id: i32, speed: usize) {
+    if id >= 4_000_000 {
+        if let Some(r) = d.rules.get_mut((id - 4_000_000) as usize) {
+            r.opt.speed = speed
+        }
+    } else if id == 149 {
+        for j in d.jobs.iter_mut().filter(|j| waiting(j)) {
+            j.opt.speed = speed
+        }
+    } else if let Some(j) = d
+        .jobs
+        .get_mut((id - 3_000_000) as usize)
+        .filter(|j| waiting(j))
+    {
+        j.opt.speed = speed
+    }
+}
+fn waiting_speed(d: &Data) -> Option<usize> {
+    let mut it = d.jobs.iter().filter(|j| waiting(j)).map(|j| j.opt.speed);
+    let first = it.next()?;
+    it.all(|i| i == first).then_some(first)
+}
+unsafe fn speed_menu(h: HWND, id: i32) {
+    let (title, current) = {
+        let s = state().lock().unwrap();
+        let d = &s.d;
+        if id >= 4_000_000 {
+            let Some(r) = d.rules.get((id - 4_000_000) as usize) else {
+                return;
+            };
+            ("Folder speed • future clips", Some(r.opt.speed))
+        } else if id == 149 {
+            ("Speed for all waiting conversions", waiting_speed(d))
+        } else {
+            let Some(j) = d.jobs.get((id - 3_000_000) as usize).filter(|j| waiting(j)) else {
+                return;
+            };
+            ("Speed for this clip", Some(j.opt.speed))
+        }
+    };
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+    AppendMenuW(menu, MF_DISABLED | MF_GRAYED, 0, w(title).as_ptr());
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    for (i, label) in SPEEDS.iter().enumerate() {
+        AppendMenuW(
+            menu,
+            MF_STRING | if current == Some(i) { MF_CHECKED } else { 0 },
+            i + 1,
+            w(label).as_ptr(),
+        );
+    }
+    let mut p = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut p);
+    let choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, 0, h, null());
+    DestroyMenu(menu);
+    if (1..=3).contains(&choice) {
+        let mut s = state().lock().unwrap();
+        set_speed(&mut s.d, id, choice as usize - 1);
+        save(&mut s);
+    }
+}
+#[test]
+fn speed_scope() {
+    let mut d = Data::default();
+    for (status, action) in [
+        ("Queued", "Convert"),
+        ("Queued", "Convert"),
+        ("Running", "Convert"),
+        ("Queued", "Audio"),
+        ("Completed", "Convert"),
+    ] {
+        d.jobs.push(Job {
+            status: status.into(),
+            action: action.into(),
+            opt: Opt {
+                speed: 1,
+                profile: 4,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+    d.rules.push(Rule {
+        path: "Videos".into(),
+        enabled: true,
+        opt: Opt::default(),
+    });
+    set_speed(&mut d, 3_000_000, 2);
+    assert_eq!(waiting_speed(&d), None);
+    assert_eq!(d.jobs[1].opt.speed, 1);
+    set_speed(&mut d, 149, 0);
+    set_speed(&mut d, 4_000_000, 2);
+    let d: Data = serde_json::from_str(&serde_json::to_string(&d).unwrap()).unwrap();
+    assert_eq!(waiting_speed(&d), Some(0));
+    assert_eq!(d.rules[0].opt.speed, 2);
+    assert_eq!(d.opt.speed, 1);
+    assert!(d.jobs[2..].iter().all(|j| j.opt.speed == 1));
+    assert!(d.jobs.iter().all(|j| j.opt.profile == 4));
+}
 unsafe fn choose_profile(
     h: HWND,
     footer: bool,
@@ -3516,7 +3638,8 @@ unsafe fn click(h: HWND, id: i32) -> R<()> {
         }
         141 => library::select(None),
         142 => library::recompress(h)?,
-        2_000_000.. => library::select(Some((id - 2_000_000) as usize)),
+        149 | 3_000_000.. => speed_menu(h, id),
+        2_000_000..=2_999_999 => library::select(Some((id - 2_000_000) as usize)),
         1_000_000.. => {
             let path = {
                 let s = state().lock().unwrap();
@@ -4126,6 +4249,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
             let id = HITS.with(|m| {
                 m.borrow()
                     .iter()
+                    .rev()
                     .find(|&&(l, t, r, b, _)| x >= l && x < r && y >= t && y < b)
                     .map(|v| v.4)
             });
@@ -4144,7 +4268,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
                 } else if !before.2
                     && (before.0 != PAGE
                         || before.1 != live::SETTINGS
-                        || matches!(i, 141 | 2_000_000..))
+                        || matches!(i, 141 | 2_000_000..=2_999_999))
                 {
                     start_transition(h);
                 }

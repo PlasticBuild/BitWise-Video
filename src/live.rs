@@ -1184,7 +1184,22 @@ pub unsafe fn queue_page(c: &Canvas, s: &State, view: View) {
     } else {
         c.button(238, 103, 143, "+  Add videos", true, 10);
         c.button(393, 103, 145, "Clear waiting", false, 18);
-        c.text(555, 110, 180, 14, DIM, &format!("{n} in queue"), false);
+        if s.d.jobs.iter().any(waiting) {
+            c.button(
+                550,
+                103,
+                201,
+                &format!(
+                    "Speed  |  {}  ▾",
+                    waiting_speed(&s.d).map(|i| SPEEDS[i]).unwrap_or("Mixed")
+                ),
+                false,
+                149,
+            );
+            c.text(440, 32, 200, 14, DIM, &format!("{n} in queue"), false);
+        } else {
+            c.text(555, 110, 180, 14, DIM, &format!("{n} in queue"), false);
+        }
     }
     c.button(763 + dx, 103, 90, "Top", false, 112);
     c.button(865 + dx, 103, 76, "Grid", !LIST, 110);
@@ -1256,7 +1271,15 @@ pub unsafe fn queue_page(c: &Canvas, s: &State, view: View) {
         };
         if LIST {
             picture(c, j, x + 6, y + 4, 66, 37, 0);
-            c.text(x + 85, y + 10, 431 + dx, 15, FG, &name(&j.path), true);
+            c.text(
+                x + 85,
+                y + 10,
+                if waiting(j) { 310 } else { 431 } + dx,
+                15,
+                FG,
+                &name(&j.path),
+                true,
+            );
             c.text(
                 x + 532 + dx,
                 y + 11,
@@ -1319,6 +1342,8 @@ pub unsafe fn queue_page(c: &Canvas, s: &State, view: View) {
                 DIM,
                 &if library {
                     format!("{}  •  {}  •  {}", label, j.codec, size(j.after))
+                } else if waiting(j) {
+                    format!("{} • {} bit", CODECS[j.opt.codec], j.opt.depth)
                 } else {
                     format!(
                         "{}   •   {}   •   {} bit",
@@ -1343,7 +1368,30 @@ pub unsafe fn queue_page(c: &Canvas, s: &State, view: View) {
                 } else {
                     30000 + *idx as i32
                 },
-            )
+            );
+            if !library && waiting(j) {
+                let (a, b) = if LIST {
+                    (x + 412 + dx, y + 8)
+                } else {
+                    (x + width - 111, y + 168)
+                };
+                let id = 3_000_000 + *idx as i32;
+                c.rect(a, b, 101, 28, 0x28445a, 10);
+                c.text(
+                    a + 11,
+                    b + 3,
+                    90,
+                    13,
+                    MINT,
+                    &format!("{}  ▾", SPEEDS[j.opt.speed]),
+                    true,
+                );
+                let t = b.max(top);
+                let h = (b + 28).min(bottom) - t;
+                if h > 0 {
+                    hit(a, t, 101, h, id)
+                }
+            }
         }
     }
     RestoreDC(c.dc, dc);
