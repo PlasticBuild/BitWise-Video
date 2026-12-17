@@ -2718,7 +2718,7 @@ unsafe fn paint(h: HWND) {
                 596,
                 14,
                 MINT,
-                "Changing a preset or speed leaves the running clip alone.",
+                "Preset, codec and speed changes leave the running clip alone.",
                 true,
             )
         } else if history {
@@ -2764,42 +2764,57 @@ unsafe fn paint(h: HWND) {
             c.rect(238, y, 787, 56, PANEL, 12);
             if rules {
                 let r = &d.rules[i];
-                c.text(252, y + 1, 159, 15, FG, &name(&r.path), true);
+                c.text(252, y + 1, 196, 15, FG, &name(&r.path), true);
                 c.text(
-                    415,
-                    y + 3,
-                    90,
+                    252,
+                    y + 25,
+                    87,
                     13,
                     if counts[i] > 0 { MINT } else { DIM },
                     &format!("{} waiting", counts[i]),
                     true,
                 );
-                c.text(252, y + 25, 250, 13, DIM, &r.path, false);
+                c.text(341, y + 25, 110, 13, DIM, &r.path, false);
                 c.button(
-                    508,
+                    456,
                     y + 8,
-                    169,
+                    151,
                     &format!("{}  ▾", PROFILES[r.opt.profile]),
                     false,
                     5000 + i as i32,
                 );
+                let label = if r.opt.codec == 0 {
+                    "Smart"
+                } else if av1_mode(r.opt.codec) {
+                    "AV1"
+                } else {
+                    "H.265"
+                };
                 c.button(
-                    686,
+                    614,
                     y + 8,
-                    124,
+                    92,
+                    &format!("{}  ▾", label),
+                    false,
+                    5_000_000 + i as i32,
+                );
+                c.button(
+                    713,
+                    y + 8,
+                    108,
                     &format!("{}  ▾", SPEEDS[r.opt.speed]),
                     false,
                     4_000_000 + i as i32,
                 );
                 c.button(
-                    820,
+                    828,
                     y + 8,
-                    96,
+                    86,
                     if r.enabled { "Pause" } else { "Enable" },
                     false,
                     10000 + i as i32,
                 );
-                c.button(926, y + 8, 89, "Remove", false, 20000 + i as i32)
+                c.button(921, y + 8, 94, "Remove", false, 20000 + i as i32)
             } else {
                 let (k, j) = list[i];
                 c.text(252, y + 2, 548, 15, FG, &name(&j.path), true);
@@ -3403,6 +3418,7 @@ fn folder_counts(d: &Data) -> Vec<usize> {
     counts
 }
 enum FolderChange {
+    Codec(usize),
     Preset(usize),
     Speed(usize),
 }
@@ -3411,6 +3427,7 @@ fn update_folder(d: &mut Data, idx: usize, change: FolderChange) {
         return;
     };
     match change {
+        FolderChange::Codec(codec) => rule.opt.codec = codec,
         FolderChange::Speed(speed) => rule.opt.speed = speed,
         FolderChange::Preset(profile) => folder_preset(&mut rule.opt, profile),
     }
@@ -3420,6 +3437,7 @@ fn update_folder(d: &mut Data, idx: usize, change: FolderChange) {
             continue;
         }
         match change {
+            FolderChange::Codec(_) => j.opt.codec = opt.codec,
             FolderChange::Speed(_) => j.opt.speed = opt.speed,
             FolderChange::Preset(_) => {
                 j.opt.profile = opt.profile;
@@ -3478,6 +3496,16 @@ fn folder_queue_scope() {
     assert!(d.jobs[2..].iter().all(|j| j.opt.speed == 2));
     d.rules[0].opt.recursive = true;
     assert_eq!(folder_counts(&d), vec![3, 1]);
+    update_folder(&mut d, 0, FolderChange::Codec(2));
+    let mut d: Data = serde_json::from_slice(&serde_json::to_vec(&d).unwrap()).unwrap();
+    assert_eq!(d.rules[0].opt.codec, 2);
+    assert!(d.jobs[..3]
+        .iter()
+        .all(|j| j.opt.codec == 2 && j.opt.profile == 1 && j.opt.recycle));
+    assert!(d.jobs[3..].iter().all(|j| j.opt.codec == 1));
+    assert_eq!(d.jobs[0].opt.speed, 0);
+    assert_eq!(d.jobs[2].opt.speed, 2);
+    update_folder(&mut d, 0, FolderChange::Codec(1));
     update_folder(&mut d, 0, FolderChange::Preset(4));
     let d: Data = serde_json::from_slice(&serde_json::to_vec(&d).unwrap()).unwrap();
     assert!(d.jobs[..3].iter().all(|j| j.opt.profile == 4
@@ -3638,6 +3666,44 @@ fn current_speed_scope() {
     assert!(!change_batch_speed(&mut s, None, 2));
     assert_eq!(waiting_speed(&s.d), Some(2));
     assert_eq!(s.d.jobs[0].opt.speed, 0);
+}
+unsafe fn folder_codec_menu(h: HWND, idx: usize) {
+    let (path, current) = {
+        let s = state().lock().unwrap();
+        let Some(r) = s.d.rules.get(idx) else { return };
+        (r.path.clone(), r.opt.codec)
+    };
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+    AppendMenuW(
+        menu,
+        MF_DISABLED | MF_GRAYED,
+        0,
+        w("Folder codec • waiting and new clips").as_ptr(),
+    );
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    for codec in [1, 2] {
+        let checked = current != 0 && av1_mode(current) == av1_mode(codec);
+        AppendMenuW(
+            menu,
+            MF_STRING | if checked { MF_CHECKED } else { 0 },
+            codec,
+            w(CODECS[codec]).as_ptr(),
+        );
+    }
+    let mut p = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut p);
+    let choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, 0, h, null());
+    DestroyMenu(menu);
+    if matches!(choice, 1 | 2) {
+        let mut s = state().lock().unwrap();
+        if s.d.rules.get(idx).is_some_and(|r| r.path == path) {
+            update_folder(&mut s.d, idx, FolderChange::Codec(choice as usize));
+            save(&mut s);
+        }
+    }
 }
 unsafe fn speed_menu(h: HWND, id: i32) {
     let expected;
@@ -3956,7 +4022,8 @@ unsafe fn click(h: HWND, id: i32) -> R<()> {
         }
         141 => library::select(None),
         142 => library::recompress(h)?,
-        149 | 150 | 3_000_000.. => speed_menu(h, id),
+        5_000_000.. => folder_codec_menu(h, (id - 5_000_000) as usize),
+        149 | 150 | 3_000_000..=4_999_999 => speed_menu(h, id),
         2_000_000..=2_999_999 => library::select(Some((id - 2_000_000) as usize)),
         1_000_000.. => {
             let path = {
