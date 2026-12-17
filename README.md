@@ -163,6 +163,8 @@ Build with stable Rust on Windows x64 using `cargo build --release --locked`. Th
 
 ## Library and folder presets
 
+**Convert → Speed** sits beside Preset. Changing speed restarts the current video from the beginning. Choosing the same speed keeps progress. While idle, this sets the speed for new manual jobs. Waiting clips and watched folders keep their own settings.
+
 **Job queue → Speed** changes all waiting video conversions. To change one clip, use its speed dropdown in Grid or List. Choose Fast, Balanced or Quality. Mixed means waiting clips have different speeds. These controls leave the current encode, codec, quality target and folder defaults alone.
 
 **Watch folders** has a speed dropdown beside each folder’s preset. Set it once for future arrivals. To change clips already waiting, use Job queue.

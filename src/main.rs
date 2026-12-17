@@ -1994,6 +1994,16 @@ impl Canvas {
             self.rect(x + 65, y + 9, 1, 20, 0x678297, 0);
             self.text(x + 76, y + 7, 128, 14, FG, label, true);
             self.text(x + 206, y + 5, 20, 15, FG, "▾", true);
+        } else if id == 150 {
+            let offset = if width > 120 {
+                self.text(x + 11, y + 6, 50, 15, FG, "Speed", true);
+                self.rect(x + 62, y + 9, 1, 20, 0x678297, 0);
+                72
+            } else {
+                12
+            };
+            self.text(x + offset, y + 7, width - offset - 20, 14, FG, label, true);
+            self.text(x + width - 21, y + 5, 19, 15, FG, "▾", true);
         } else if id == 127 {
             self.text(x + 26, y + 6, width - 48, 16, BG, label, false);
             self.glyph(x + 146, y + 12, 14, BG, 0xe8a7);
@@ -2827,10 +2837,17 @@ unsafe fn paint(h: HWND) {
     } else {
         "Ready   /   Game protection active".into()
     };
+    let speed_width = if PAGE != 1 || s.active.is_some_and(|i| d.jobs[i].action != "Convert") {
+        0
+    } else if dx + inset >= 65 {
+        185
+    } else {
+        127
+    };
     c.text(
         254 - inset,
         615 + dy,
-        298 + dx + inset,
+        298 + dx + inset - speed_width,
         15,
         MINT,
         &label,
@@ -2839,7 +2856,7 @@ unsafe fn paint(h: HWND) {
     c.text(
         254 - inset,
         640 + dy,
-        298 + dx + inset,
+        298 + dx + inset - speed_width,
         13,
         DIM,
         &s.active.map(|i| name(&d.jobs[i].path)).unwrap_or(format!(
@@ -2848,7 +2865,25 @@ unsafe fn paint(h: HWND) {
         )),
         false,
     );
-    c.button(565 + dx, 623 + dy, 228, PROFILES[o.profile], false, 117);
+    c.button(
+        565 + dx - speed_width,
+        623 + dy,
+        228,
+        PROFILES[o.profile],
+        false,
+        117,
+    );
+    if speed_width > 0 {
+        let speed = s.active.map_or(o.speed, |i| d.jobs[i].opt.speed);
+        c.button(
+            805 + dx - speed_width,
+            623 + dy,
+            speed_width - 12,
+            SPEEDS[speed],
+            false,
+            150,
+        );
+    }
 
     c.button(
         805 + dx,
@@ -3355,11 +3390,140 @@ fn waiting_speed(d: &Data) -> Option<usize> {
     let first = it.next()?;
     it.all(|i| i == first).then_some(first)
 }
+fn change_current_speed(s: &mut State, expected: Option<usize>, speed: usize) -> bool {
+    if s.active != expected || s.committing {
+        return false;
+    }
+    let Some(i) = expected else {
+        s.d.opt.speed = speed;
+        return false;
+    };
+    let j = &mut s.d.jobs[i];
+    if j.status != "Running" || j.action != "Convert" || j.opt.speed == speed {
+        return false;
+    }
+    j.opt.speed = speed;
+    s.restart = true;
+    s.stage = "Restarting with new speed…".into();
+    true
+}
+#[test]
+#[ignore = "runs isolated AV1 speed restart with FFmpeg"]
+fn restart_speed_encode() {
+    STATE.set(Default::default()).ok().unwrap();
+    let dir = std::env::temp_dir().join(format!("BitWise-Speed-{}-{}", std::process::id(), now()));
+    fs::create_dir(&dir).unwrap();
+    {
+        let file = |n: &str| Temp(dir.join(n).to_string_lossy().into_owned());
+        let src = file("source.mp4");
+        run(
+            0,
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=640x360:rate=30:duration=4",
+                "-c:v",
+                "libx264",
+                &src.0,
+            ],
+        )
+        .unwrap();
+        let old = Opt {
+            speed: 2,
+            ..Default::default()
+        };
+        {
+            let mut s = state().lock().unwrap();
+            s.d.jobs.push(Job {
+                status: "Running".into(),
+                action: "Convert".into(),
+                opt: old.clone(),
+                ..Default::default()
+            });
+            s.active = Some(0);
+        }
+        let signal = thread::spawn(|| {
+            for _ in 0..500 {
+                if PID.load(SeqCst) != 0 {
+                    thread::sleep(Duration::from_millis(200));
+                    let mut s = state().lock().unwrap();
+                    assert!(change_current_speed(&mut s, Some(0), 0));
+                    STOP.store(true, SeqCst);
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            panic!("encoder did not start")
+        });
+        let partial = file("partial.mp4");
+        let interrupted = encode(&src.0, &partial.0, &old, 1, 1200, false, None);
+        signal.join().unwrap();
+        assert!(interrupted.is_err());
+        STOP.store(false, SeqCst);
+        let fast = {
+            let mut s = state().lock().unwrap();
+            assert!(s.restart);
+            s.restart = false;
+            s.d.jobs[0].opt.clone()
+        };
+        assert_eq!(fast.speed, 0);
+        let out = file("fast.mp4");
+        encode(&src.0, &out.0, &fast, 1, 1200, false, None).unwrap();
+        let meta = probe(&out.0, true).unwrap();
+        let v = video(&meta).unwrap();
+        assert!(matches_output(v, 1, 10));
+        assert_eq!(v["nb_read_frames"], "120");
+    }
+    fs::remove_dir(dir).unwrap();
+}
+#[test]
+fn current_speed_scope() {
+    let mut s = State::default();
+    for status in ["Running", "Queued"] {
+        s.d.jobs.push(Job {
+            action: "Convert".into(),
+            status: status.into(),
+            opt: Opt {
+                speed: 1,
+                recycle: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    }
+    s.active = Some(0);
+    assert!(!change_current_speed(&mut s, Some(0), 1));
+    assert!(!change_current_speed(&mut s, Some(1), 2));
+    s.committing = true;
+    assert!(!change_current_speed(&mut s, Some(0), 2));
+    assert!(!s.restart);
+    s.committing = false;
+    assert!(change_current_speed(&mut s, Some(0), 0));
+    assert!(s.restart && s.d.jobs[0].opt.recycle);
+    assert_eq!(s.d.jobs[0].opt.speed, 0);
+    assert_eq!(s.d.jobs[1].opt.speed, 1);
+    assert_eq!(s.d.opt.speed, 1);
+}
 unsafe fn speed_menu(h: HWND, id: i32) {
+    let expected;
     let (title, current) = {
         let s = state().lock().unwrap();
         let d = &s.d;
-        if id >= 4_000_000 {
+        expected = s.active;
+        if id == 150 {
+            if let Some(i) = expected {
+                if s.committing || d.jobs[i].action != "Convert" {
+                    return;
+                }
+                (
+                    "Current clip • changing speed restarts encoding",
+                    Some(d.jobs[i].opt.speed),
+                )
+            } else {
+                ("Speed for new manual conversions", Some(d.opt.speed))
+            }
+        } else if id >= 4_000_000 {
             let Some(r) = d.rules.get((id - 4_000_000) as usize) else {
                 return;
             };
@@ -3393,7 +3557,13 @@ unsafe fn speed_menu(h: HWND, id: i32) {
     DestroyMenu(menu);
     if (1..=3).contains(&choice) {
         let mut s = state().lock().unwrap();
-        set_speed(&mut s.d, id, choice as usize - 1);
+        if id == 150 {
+            if change_current_speed(&mut s, expected, choice as usize - 1) {
+                STOP.store(true, SeqCst);
+            }
+        } else {
+            set_speed(&mut s.d, id, choice as usize - 1);
+        }
         save(&mut s);
     }
 }
@@ -3465,7 +3635,21 @@ unsafe fn choose_profile(
     }
     let v = View::window(h);
     let (x, y) = if footer {
-        (566 + v.extra + 205 - v.left - v.side, 618 + v.tall - v.top)
+        (
+            566 + v.extra + 205
+                - v.left
+                - v.side
+                - if PAGE == 1 {
+                    if v.extra + 205 - v.left - v.side >= 65 {
+                        185
+                    } else {
+                        127
+                    }
+                } else {
+                    0
+                },
+            618 + v.tall - v.top,
+        )
     } else {
         (238, 185)
     };
@@ -3638,7 +3822,7 @@ unsafe fn click(h: HWND, id: i32) -> R<()> {
         }
         141 => library::select(None),
         142 => library::recompress(h)?,
-        149 | 3_000_000.. => speed_menu(h, id),
+        149 | 150 | 3_000_000.. => speed_menu(h, id),
         2_000_000..=2_999_999 => library::select(Some((id - 2_000_000) as usize)),
         1_000_000.. => {
             let path = {
