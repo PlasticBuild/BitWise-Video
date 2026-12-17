@@ -376,12 +376,26 @@ unsafe fn smooth_panel(dc: HDC, x: i32, y: i32, a: i32, b: i32, r: i32, colors: 
     ok
 }
 pub unsafe fn glass(dc: HDC, x: i32, y: i32, a: i32, b: i32, r: i32, col: u32) {
+    glass_at(dc, x, y, a, b, r, col, 0.);
+}
+pub unsafe fn glass_at(dc: HDC, x: i32, y: i32, a: i32, b: i32, r: i32, col: u32, hover: f64) {
     let (top, base, edge) = match col {
         PANEL => (0x233246, 0x131e2e, 0x3a4d61),
         LINE => (0x374a61, 0x202f43, 0x52687e),
         MINT => (0x98ffde, 0x4adab7, 0xc5ffef),
         _ => (0x205051, 0x103035, 0x357570),
     };
+    let top = blend(
+        top,
+        if col == MINT { 0xd6fff3 } else { 0x527990 },
+        hover * 0.70,
+    );
+    let base = blend(
+        base,
+        if col == MINT { 0x74f8d7 } else { 0x26516a },
+        hover * 0.7,
+    );
+    let edge = blend(edge, if col == MINT { 0xffffff } else { 0x8ce9da }, hover);
     if smooth_panel(dc, x, y, a, b, r, [top, base, edge]) {
         return;
     }
@@ -420,33 +434,191 @@ pub unsafe fn lookup(x: i32, y: i32) -> i32 {
             .map_or(-1, |v| v.4)
     })
 }
+pub const HOVER_TIMER: usize = 6;
+#[derive(Default)]
+struct HoverMotion {
+    items: Vec<(i32, Slide)>,
+    current: Option<i32>,
+}
+impl HoverMotion {
+    fn at(slide: Slide, now: Instant) -> f64 {
+        slide.at(now.saturating_duration_since(slide.start).as_secs_f64() * 1.25)
+    }
+    fn target(&mut self, next: Option<i32>, now: Instant, animate: bool) {
+        if next == self.current {
+            return;
+        }
+        self.current = next;
+        if !animate {
+            self.items.clear();
+        }
+        for (id, slide) in &mut self.items {
+            let goal = if Some(*id) == next { 1. } else { 0. };
+            if slide.to != goal {
+                *slide = Slide {
+                    start: now,
+                    from: Self::at(*slide, now),
+                    to: goal,
+                };
+            }
+        }
+        if let Some(id) = next {
+            if !self.items.iter().any(|a| a.0 == id) {
+                self.items.push((
+                    id,
+                    Slide {
+                        start: now,
+                        from: if animate { 0. } else { 1. },
+                        to: 1.,
+                    },
+                ));
+            }
+        }
+    }
+    fn sample(&mut self, now: Instant) -> bool {
+        self.items
+            .retain(|(_, s)| s.to > 0. || Self::at(*s, now) > 0.);
+        self.items.iter().any(|(_, s)| Self::at(*s, now) != s.to)
+    }
+}
+thread_local! {
+    static MOTION:std::cell::RefCell<HoverMotion>=Default::default();
+    static LEVELS:std::cell::RefCell<Vec<(i32,f64)>>=Default::default();
+    static BUTTONS:std::cell::RefCell<Vec<i32>>=Default::default();
+}
+pub fn amount(id: i32) -> f64 {
+    LEVELS.with(|items| {
+        items
+            .borrow()
+            .iter()
+            .find(|v| v.0 == id)
+            .map_or(0., |v| v.1)
+    })
+}
+pub unsafe fn begin_hover(h: HWND) {
+    BUTTONS.with(|b| b.borrow_mut().clear());
+    MOTION.with(|m| {
+        let mut m = m.borrow_mut();
+        let now = Instant::now();
+        if !m.sample(now) {
+            KillTimer(h, HOVER_TIMER);
+        }
+        LEVELS.with(|items| {
+            let mut items = items.borrow_mut();
+            items.clear();
+            items.extend(
+                m.items
+                    .iter()
+                    .map(|(id, s)| (*id, HoverMotion::at(*s, now))),
+            );
+        });
+    });
+}
+pub unsafe fn clear_hover(h: HWND) {
+    KillTimer(h, HOVER_TIMER);
+    HOVER = -1;
+    MOTION.with(|m| *m.borrow_mut() = HoverMotion::default());
+}
+pub unsafe fn button_motion(dc: HDC, id: i32) -> (i32, f64) {
+    BUTTONS.with(|b| b.borrow_mut().push(id));
+    let level = amount(id);
+    if level <= 0. {
+        return (0, 0.);
+    }
+    let old = SaveDC(dc);
+    if old != 0 {
+        let mut scale: SIZE = zeroed();
+        GetViewportExtEx(dc, &mut scale);
+        let rise = (level * 3. * scale.cy as f64 / 690.).round() as i32;
+        OffsetViewportOrgEx(dc, 0, -rise, null_mut());
+    }
+    (old, level)
+}
 pub unsafe fn lift(c: &Canvas, h: HWND) {
     let mut pt = POINT { x: 0, y: 0 };
     GetCursorPos(&mut pt);
+    let here = WindowFromPoint(pt) == h;
     ScreenToClient(h, &mut pt);
     (pt.x, pt.y) = View::window(h).local(pt.x, pt.y);
-    HOVER = lookup(pt.x, pt.y);
-    if HOVER < 0 || HOVER == 87 || HOVER == 119 || !EDIT.is_null() {
-        return;
-    }
-    let target = HITS.with(|v| v.borrow().iter().find(|v| v.4 == HOVER).copied());
-    if let Some((x, y, r, b, _)) = target {
-        let (a, d) = (r - x, b - y);
-        if d < 25 {
-            return;
+    HOVER = if here && EDIT.is_null() {
+        lookup(pt.x, pt.y)
+    } else {
+        -1
+    };
+    let next = if matches!(HOVER, -1 | 87 | 119 | 133) {
+        None
+    } else {
+        Some(HOVER)
+    };
+    MOTION.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.current != next {
+            let mut enabled = 1i32;
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                (&mut enabled as *mut i32).cast(),
+                0,
+            );
+            let animate = enabled != 0 && SetTimer(h, HOVER_TIMER, 15, None) != 0;
+            m.target(next, Instant::now(), animate);
+            if !animate {
+                InvalidateRect(h, null(), 0);
+            }
         }
-        let old = SaveDC(c.dc);
-        if matches!(PAGE, 2 | 10) && y > 145 {
-            IntersectClipRect(c.dc, 230, 152, 1030 + View::window(h).extra, 154 + SPAN);
+    });
+    // Other interactive tiles keep their own content and ease the outline in and out.
+    LEVELS.with(|items| {
+        for &(id, value) in items.borrow().iter() {
+            if value <= 0.
+                || matches!(id, 0..=9 | 118 | 140 | 143)
+                || BUTTONS.with(|b| b.borrow().contains(&id))
+            {
+                continue;
+            }
+            let hit = HITS.with(|v| v.borrow().iter().find(|v| v.4 == id).copied());
+            if let Some((x, y, r, b, _)) = hit {
+                if b - y < 25 {
+                    continue;
+                }
+                let saved = SaveDC(c.dc);
+                if matches!(PAGE, 2 | 10) && y > 145 && y < 154 + SPAN {
+                    IntersectClipRect(c.dc, 230, 152, 1030 + View::window(h).extra, 154 + SPAN);
+                }
+                let rise = (3. * value).round() as i32;
+                let reg = CreateRoundRectRgn(x, y - rise, r + 1, b + 1 - rise, 15, 15);
+                clip_round(c.dc, reg);
+                if rise > 0 {
+                    BitBlt(c.dc, x, y - rise, r - x, b - y, c.dc, x, y, SRCCOPY);
+                }
+                outline(c.dc, reg, blend(0x344658, 0x8ce9da, value));
+                RestoreDC(c.dc, saved);
+                DeleteObject(reg);
+            }
         }
-        let reg = CreateRoundRectRgn(x, y - 3, r + 1, b - 2, 15, 15);
-        clip_round(c.dc, reg);
-        BitBlt(c.dc, x, y - 3, a, d, c.dc, x, y, SRCCOPY);
-        outline(c.dc, reg, 0x8ce9da);
-        RestoreDC(c.dc, old);
-        DeleteObject(reg);
-    }
+    });
 }
+#[test]
+fn hover_reverses_without_jumps() {
+    let t = Instant::now();
+    let mut m = HoverMotion::default();
+    m.target(Some(12), t, true);
+    let half = t + Duration::from_millis(80);
+    m.target(Some(13), half, true);
+    assert_eq!(m.items[0].1.from, 0.5);
+    assert_eq!(m.items[1].1.from, 0.);
+    let again = half + Duration::from_millis(80);
+    m.target(Some(12), again, true);
+    assert_eq!(m.items[0].1.from, 0.25);
+    assert_eq!(m.items[1].1.from, 0.5);
+    assert!(!m.sample(t + Duration::from_secs(1)));
+    m.target(None, t + Duration::from_secs(1), true);
+    assert!(!m.sample(t + Duration::from_secs(2)));
+    assert!(m.items.is_empty());
+    m.target(Some(12), t, false);
+    assert!(!m.sample(t));
+}
+
 pub unsafe fn scroll(y: i32) {
     TOP = (((y - 154 - THUMB / 2) as f64 / (SPAN - THUMB).max(1) as f64) * MAX as f64)
         .round()
@@ -907,7 +1079,7 @@ fn tick(n: f64) -> String {
         .trim_end_matches('.')
         .into()
 }
-fn blend(a: u32, b: u32, f: f64) -> u32 {
+pub fn blend(a: u32, b: u32, f: f64) -> u32 {
     let mut v = 0;
     for k in [0, 8, 16] {
         v |=

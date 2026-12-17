@@ -1712,7 +1712,17 @@ impl Canvas {
         DeleteObject(f);
     }
     unsafe fn button(&self, x: i32, y: i32, width: i32, label: &str, hot: bool, id: i32) {
-        self.rect(x, y, width, 38, if hot { MINT } else { LINE }, 13);
+        let (saved, level) = live::button_motion(self.dc, id);
+        live::glass_at(
+            self.dc,
+            x,
+            y,
+            width,
+            38,
+            13,
+            if hot { MINT } else { LINE },
+            level,
+        );
         self.text(
             x + 13,
             y + 6,
@@ -1722,6 +1732,12 @@ impl Canvas {
             label,
             true,
         );
+        if id == 117 {
+            self.text(x + 205, y + 5, 22, 15, FG, "▾", true);
+        }
+        if saved != 0 {
+            RestoreDC(self.dc, saved);
+        }
         hit(x, y, width, 38, id)
     }
 }
@@ -2171,6 +2187,7 @@ unsafe fn position_editor(h: HWND) {
     }
 }
 unsafe fn paint(h: HWND) {
+    live::begin_hover(h);
     HITS.with(|m| m.borrow_mut().clear());
     let mut ps = zeroed();
     let dc = BeginPaint(h, &mut ps);
@@ -2508,7 +2525,7 @@ unsafe fn paint(h: HWND) {
         false,
         117,
     );
-    c.text(770 + dx, 628 + dy, 22, 15, FG, "▾", true);
+
     c.button(
         805 + dx,
         623 + dy,
@@ -2587,7 +2604,7 @@ unsafe fn paint(h: HWND) {
         if !rail {
             c.text(
                 sx + 20,
-                sy + sh - 99,
+                sy + sh - 110,
                 163,
                 12,
                 DIM,
@@ -2596,23 +2613,25 @@ unsafe fn paint(h: HWND) {
             );
             c.text(
                 sx + 20,
-                sy + sh - 73,
+                sy + sh - 87,
                 165,
                 14,
                 FG,
                 &format!("{} waiting", pending),
                 false,
             );
-            c.text(
-                sx + 20,
-                sy + sh - 45,
-                170,
-                12,
-                DIM,
-                concat!("BitWise Video   /   ", env!("CARGO_PKG_VERSION")),
-                false,
-            );
         }
+        let footer = sx + if rail { 60 + shift } else { 20 };
+        c.text(
+            footer,
+            sy + sh - 60,
+            170,
+            12,
+            DIM,
+            concat!("BitWise Video   /   ", env!("CARGO_PKG_VERSION")),
+            false,
+        );
+        c.text(footer, sy + sh - 37, 170, 12, MINT, "by PlasticBuild", true);
     }
     if small {
         for i in 0..3 {
@@ -2624,15 +2643,8 @@ unsafe fn paint(h: HWND) {
             c.text(sx + 56 + shift, sy + 81, 138, 15, DIM, "Hide menu", false);
         }
         // Keycap and disclosure arrow share the full click target.
-        let over = live::HOVER == 140;
-        c.rect(
-            sx + 7,
-            sy + 77,
-            44,
-            35,
-            if over { 0x205051 } else { LINE },
-            11,
-        );
+        let (motion, level) = live::button_motion(c.dc, 140);
+        live::glass_at(c.dc, sx + 7, sy + 77, 44, 35, 11, LINE, level);
         c.rect(sx + 11, sy + 83, 25, 24, 0x0b1626, 6);
         c.rect(sx + 11, sy + 82, 25, 22, 0x435873, 6);
         c.text(sx + 16, sy + 82, 21, 12, FG, "F9", true);
@@ -2643,6 +2655,9 @@ unsafe fn paint(h: HWND) {
             MINT,
             if overlay { 0xe76b } else { 0xe76c },
         );
+        if motion != 0 {
+            RestoreDC(c.dc, motion);
+        }
         hit(sx + 7, sy + 77, if overlay { 185 } else { 44 }, 35, 140);
     }
     for (row, &i) in NAV.iter().enumerate() {
@@ -2654,9 +2669,12 @@ unsafe fn paint(h: HWND) {
             };
         let on = PAGE == i as i32;
         let id = if i == 10 { 118 } else { i as i32 };
-        let over = live::HOVER == id;
-        if on || over {
-            c.rect(sx + 6, y, sw - 12, 42, if on { 0x1e393e } else { LINE }, 14);
+        let over = live::amount(id);
+        if on {
+            c.rect(sx + 6, y, sw - 12, 42, 0x1e393e, 14);
+        } else if over > 0. {
+            let bg = live::blend(0x152539, 0x0c1422, (y - sy) as f64 / sh as f64);
+            c.rect(sx + 6, y, sw - 12, 42, live::blend(bg, 0x304860, over), 14);
         }
         if on {
             c.rect(sx + 6, y + 10, 3, 22, MINT, 3)
@@ -2665,13 +2683,7 @@ unsafe fn paint(h: HWND) {
             sx + 20,
             y + 12,
             18,
-            if on {
-                MINT
-            } else if over {
-                FG
-            } else {
-                DIM
-            },
+            if on { MINT } else { live::blend(DIM, FG, over) },
             NAV_ICONS[i],
         );
         if !small {
@@ -3493,6 +3505,9 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
         }
         WM_PAINT => paint(h),
         WM_ERASEBKGND => return 1,
+        WM_TIMER if a == live::HOVER_TIMER => {
+            InvalidateRect(h, null(), 0);
+        }
         WM_TIMER if a == PAGE_TIMER => {
             if TRANSITION.with(|t| {
                 t.borrow()
@@ -3708,6 +3723,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
         WM_SIZE if a == SIZE_MINIMIZED as usize => {
             cancel_hover(h);
             cancel_leave(h);
+            live::clear_hover(h);
             stop_transition(h);
             stop_slide(h);
             PEEK.store(false, SeqCst);
@@ -3717,6 +3733,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
         WM_SIZE => {
             cancel_hover(h);
             cancel_leave(h);
+            live::clear_hover(h);
             stop_transition(h);
             stop_slide(h);
             PEEK.store(false, SeqCst);
@@ -3746,6 +3763,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
             }
         }
         WM_DESTROY => {
+            live::clear_hover(h);
             stop_transition(h);
             cancel_leave(h);
             library::close();
