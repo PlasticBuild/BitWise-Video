@@ -47,7 +47,7 @@ For example, 100 one-minute clips averaging 20 Mbps take up about **15 GB**. If 
 3. Launch from Setup, the Desktop or the Start menu. Start with **Keep original**. No account is required. Disable automatic GitHub checks in About if desired. App updates replace the executable only. Run the latest installer to refresh the private tools.
 4. The Windows ZIP is a manual alternative. It includes the legacy PowerShell installer and requires separately supplied media tools.
 
-**Resize the workspace.** The sidebar stays open at 1,060 logical pixels or wider. In a narrow window, click the menu button below the logo to open navigation until the pointer leaves. Click the logo to open About. The queue and Library show more columns and rows when space allows.
+**Resize the workspace.** The sidebar stays open at 1,060 logical pixels or wider. In a narrow window, the icons stay clickable. Hover for labels or use the F9 button below the logo to show the menu until the pointer leaves. F9 also works on the keyboard. Click the logo to open About. The queue and Library show more columns and rows when space allows.
 
 **Standardize a folder.** Open Library, choose the folder and select Recompress. Select AV1 or H.265 to queue only videos encoded with the other codec. NVENC HEVC counts as H.265. Originals stay in place. The app skips existing destinations and applies its quality and minimum savings checks. Some clips may have no smaller acceptable export.
 

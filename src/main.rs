@@ -1639,6 +1639,42 @@ impl Canvas {
         SelectObject(self.dc, pen);
         DeleteObject(b);
     }
+    unsafe fn glyph(&self, x: i32, y: i32, px: i32, color: u32, code: u16) {
+        let font = CreateFontW(
+            -px,
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            w("Segoe MDL2 Assets").as_ptr(),
+        );
+        let old = SelectObject(self.dc, font);
+        SetTextColor(self.dc, rgb(color));
+        let mut r = RECT {
+            left: x - 2,
+            top: y - 2,
+            right: x + px + 2,
+            bottom: y + px + 2,
+        };
+        let mut ch = code;
+        DrawTextW(
+            self.dc,
+            &mut ch,
+            1,
+            &mut r,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+        SelectObject(self.dc, old);
+        DeleteObject(font);
+    }
     unsafe fn text(&self, x: i32, y: i32, width: i32, h: i32, color: u32, t: &str, bold: bool) {
         let f = CreateFontW(
             -h,
@@ -1697,6 +1733,10 @@ static mut PAGE: i32 = 0;
 static mut OFFSET: usize = 0;
 static mut EDIT: HWND = null_mut();
 static mut FIELD: i32 = 0;
+// MDL2 code points indexed by page, independent of the navigation order.
+const NAV_ICONS: [u16; 11] = [
+    0xe80f, 0xe768, 0xea37, 0xe8b7, 0xe81c, 0xea18, 0xe70f, 0xe8ab, 0xe713, 0xe946, 0xe8f1,
+];
 const TABS: [&str; 11] = [
     "Overview",
     "Convert",
@@ -1949,33 +1989,63 @@ unsafe fn paint(h: HWND) {
         for i in 0..3 {
             c.rect(sx + 18 + i * 8, sy + 36 - i * 6, 5, 12 + i * 12, MINT, 5)
         }
-        c.rect(sx + 9, sy + 75, 40, 40, LINE, 12);
-        for i in 0..3 {
-            c.rect(sx + 20, sy + 88 + i * 6, 18, 2, FG, 2)
+        // Keycap and disclosure arrow share the full click target.
+        let over = live::HOVER == 140;
+        c.rect(
+            sx + 7,
+            sy + 77,
+            44,
+            35,
+            if over { 0x205051 } else { LINE },
+            11,
+        );
+        c.rect(sx + 11, sy + 83, 25, 24, 0x0b1626, 6);
+        c.rect(sx + 11, sy + 82, 25, 22, 0x435873, 6);
+        c.text(sx + 16, sy + 82, 21, 12, FG, "F9", true);
+        c.glyph(sx + 37, sy + 89, 10, MINT, 0xe76c);
+        hit(sx + 7, sy + 77, 44, 35, 140);
+    }
+    for (row, &i) in NAV.iter().enumerate() {
+        let y = sy
+            + if small {
+                122 + row as i32 * 45
+            } else {
+                87 + row as i32 * 45
+            };
+        let on = PAGE == i as i32;
+        let id = if i == 10 { 118 } else { i as i32 };
+        let over = live::HOVER == id;
+        if on || over {
+            c.rect(sx + 6, y, sw - 12, 42, if on { 0x1e393e } else { LINE }, 14);
         }
-        hit(sx + 9, sy + 75, 40, 40, 140);
-    } else {
-        for (row, &i) in NAV.iter().enumerate() {
-            let y = sy + 87 + row as i32 * 45;
-            let on = PAGE == i as i32;
-            let id = if i == 10 { 118 } else { i as i32 };
-            if on || live::HOVER == id {
-                c.rect(sx + 6, y, sw - 12, 42, if on { 0x1e393e } else { LINE }, 14);
-            }
+        if on {
+            c.rect(sx + 6, y + 10, 3, 22, MINT, 3)
+        }
+        c.glyph(
+            sx + 20,
+            y + 12,
+            18,
             if on {
-                c.rect(sx + 6, y + 10, 3, 22, MINT, 3)
-            }
+                MINT
+            } else if over {
+                FG
+            } else {
+                DIM
+            },
+            NAV_ICONS[i],
+        );
+        if !small {
             c.text(
-                sx + 24,
+                sx + 51,
                 y + 8,
-                160,
+                145,
                 16,
                 if on { MINT } else { FG },
                 TABS[i],
                 on,
             );
-            hit(sx + 6, y, sw - 12, 42, id);
         }
+        hit(sx + 6, y, sw - 12, 42, id);
     }
     hit(sx + 6, sy + 12, sw - 12, 58, 143);
     c.text(238, 20, 580, 30, FG, TABS[PAGE as usize], true);
@@ -2305,6 +2375,23 @@ unsafe fn paint(h: HWND) {
     c.button(921 + dx, 623 + dy, 91, "Skip", false, 51);
     drop(s);
     live::lift(&c, h);
+    if small {
+        let hover = live::HOVER;
+        let idx = if hover == 118 { 10 } else { hover };
+        let tip = if hover == 140 {
+            Some((sy + 75, "Show menu   F9"))
+        } else if hover == 143 {
+            Some((sy + 21, "About"))
+        } else {
+            NAV.iter()
+                .position(|&i| i as i32 == idx)
+                .map(|row| (sy + 124 + row as i32 * 45, TABS[idx as usize]))
+        };
+        if let Some((y, t)) = tip {
+            c.rect(sx + sw + 4, y, 160, 37, PANEL, 12);
+            c.text(sx + sw + 15, y + 6, 140, 14, FG, t, true);
+        }
+    }
     RestoreDC(mem, saved);
     if cfg!(debug_assertions) && std::env::args().any(|x| x == "--render") {
         SelectObject(mem, old);
@@ -3098,6 +3185,16 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
             live::TOP = (live::TOP - delta * (if live::LIST { 110 } else { 146 }) / 120)
                 .clamp(0, live::MAX);
             InvalidateRect(h, null(), 0);
+        }
+        WM_KEYDOWN if a == 0x78 || (a == 27 && PEEK.load(SeqCst)) => {
+            if b & (1 << 30) == 0 {
+                if PEEK.load(SeqCst) {
+                    dismiss_menu(h)
+                } else if a == 0x78 && View::window(h).side == 58 {
+                    let _ = click(h, 140);
+                    InvalidateRect(h, null(), 0);
+                }
+            }
         }
         WM_KEYDOWN if PAGE == 2 || (PAGE == 10 && !library::PLAYING.load(SeqCst)) => {
             let inc = match a {
