@@ -1273,37 +1273,28 @@ pub unsafe fn queue_page(c: &Canvas, s: &State, view: View) {
             picture(c, j, x + 6, y + 4, 66, 37, 0);
             c.text(
                 x + 85,
-                y + if waiting(j) { 0 } else { 10 },
-                if waiting(j) { 310 } else { 431 } + dx,
+                y + 10,
+                if waiting(j) { 212 } else { 431 } + dx,
                 15,
                 FG,
                 &name(&j.path),
                 true,
             );
-            if waiting(j) {
+            if !waiting(j) {
                 c.text(
-                    x + 85,
-                    y + 22,
-                    310 + dx,
+                    x + 532 + dx,
+                    y + 11,
+                    96,
                     13,
                     DIM,
-                    PROFILES[j.opt.profile],
+                    if library {
+                        &j.codec
+                    } else {
+                        CODECS[j.opt.codec]
+                    },
                     false,
                 );
             }
-            c.text(
-                x + 532 + dx,
-                y + 11,
-                96,
-                13,
-                DIM,
-                if library {
-                    &j.codec
-                } else {
-                    CODECS[j.opt.codec]
-                },
-                false,
-            );
             c.text(
                 x + 637 + dx,
                 y + 10,
@@ -1332,23 +1323,6 @@ pub unsafe fn queue_page(c: &Canvas, s: &State, view: View) {
                 &status,
                 true,
             );
-            if waiting(j) {
-                let codec = match j.opt.codec {
-                    1 | 4 | 6 | 8 => "AV1",
-                    2 | 3 | 5 | 7 => "H.265",
-                    _ => "Smart",
-                };
-                c.rect(x + width - 125, y + 15, 110, 26, 0x101826, 15);
-                c.text(
-                    x + width - 116,
-                    y + 17,
-                    100,
-                    13,
-                    FG,
-                    &format!("{} • {} bit", codec, j.opt.depth),
-                    true,
-                );
-            }
             if active {
                 let m = meter().lock().unwrap();
                 let end = percent(&m) * (width - 14) / 100;
@@ -1357,29 +1331,22 @@ pub unsafe fn queue_page(c: &Canvas, s: &State, view: View) {
                 }
             }
             c.text(x + 13, y + 143, width - 27, 15, FG, &title, true);
-            let label = if lab::classify(&j.path) == "Call of Duty" {
-                "Call of Duty"
-            } else {
-                PROFILES[j.opt.profile]
-            };
-            c.text(
-                x + 13,
-                y + 171,
-                if waiting(j) { width - 125 } else { width - 27 },
-                13,
-                DIM,
-                &if library {
+            if !waiting(j) {
+                let label = if lab::classify(&j.path) == "Call of Duty" {
+                    "Call of Duty"
+                } else {
+                    PROFILES[j.opt.profile]
+                };
+                let info = if library {
                     format!("{}  •  {}  •  {}", label, j.codec, size(j.after))
-                } else if waiting(j) {
-                    PROFILES[j.opt.profile].to_string()
                 } else {
                     format!(
                         "{}   •   {}   •   {} bit",
                         label, CODECS[j.opt.codec], j.opt.depth
                     )
-                },
-                false,
-            )
+                };
+                c.text(x + 13, y + 171, width - 27, 13, DIM, &info, false)
+            }
         }
         let top = y.max(154);
         let bottom = (y + height).min(end);
@@ -1398,26 +1365,46 @@ pub unsafe fn queue_page(c: &Canvas, s: &State, view: View) {
                 },
             );
             if !library && waiting(j) {
-                let (a, b) = if LIST {
-                    (x + 412 + dx, y + 8)
-                } else {
-                    (x + width - 111, y + 168)
+                let dropdown = |a: i32, b: i32, w: i32, id: i32, label: &str| {
+                    let t = b.max(top);
+                    let h = (b + 28).min(bottom) - t;
+                    if h <= 0 {
+                        return;
+                    }
+                    let id = id + *idx as i32;
+                    c.rect(
+                        a,
+                        b,
+                        w,
+                        28,
+                        if HOVER == id { 0x39627a } else { 0x28445a },
+                        10,
+                    );
+                    c.text(a + 8, b + 3, w - 24, 13, MINT, label, true);
+                    c.text(a + w - 16, b + 3, 15, 13, MINT, "▾", true);
+                    hit(a, t, w, h, id);
                 };
-                let id = 3_000_000 + *idx as i32;
-                c.rect(a, b, 101, 28, 0x28445a, 10);
-                c.text(
-                    a + 11,
-                    b + 3,
-                    90,
-                    13,
-                    MINT,
-                    &format!("{}  ▾", SPEEDS[j.opt.speed]),
-                    true,
-                );
-                let t = b.max(top);
-                let h = (b + 28).min(bottom) - t;
-                if h > 0 {
-                    hit(a, t, 101, h, id)
+                let codec = CODECS[codec_family(j.opt.codec)];
+                if LIST {
+                    dropdown(x + 300 + dx, y + 8, 141, 6_000_000, PROFILES[j.opt.profile]);
+                    dropdown(x + 448 + dx, y + 8, 79, 7_000_000, codec);
+                    dropdown(x + 534 + dx, y + 8, 95, 3_000_000, SPEEDS[j.opt.speed]);
+                } else {
+                    dropdown(
+                        x + 10,
+                        y + 168,
+                        width - 119,
+                        6_000_000,
+                        PROFILES[j.opt.profile],
+                    );
+                    dropdown(
+                        x + width - 134,
+                        y + 14,
+                        119,
+                        7_000_000,
+                        &format!("{} • {} bit", codec, j.opt.depth),
+                    );
+                    dropdown(x + width - 103, y + 168, 93, 3_000_000, SPEEDS[j.opt.speed]);
                 }
             }
         }

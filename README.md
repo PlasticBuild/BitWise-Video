@@ -167,7 +167,7 @@ Build with stable Rust on Windows x64 using `cargo build --release --locked`. Th
 
 **Convert → Speed** changes encoder speed. Your choice applies to the active video, all waiting conversions and new manual jobs. Choosing a different speed restarts the active video. Choosing its current speed updates the queue without losing progress. Watched folders retain their defaults for future arrivals.
 
-**Job queue → Speed** changes all waiting video conversions. To change one clip, use its speed dropdown in Grid or List. Choose Fast, Balanced or Quality. Mixed means waiting clips have different speeds. These controls leave the current encode, codec, quality target and folder defaults alone.
+**Job queue → Speed** changes all waiting video conversions. To change one waiting clip, use its preset, codec or speed dropdown in Grid or List. In Grid, the codec is in the upper right of the thumbnail. These edits affect only that clip. Choose Fast, Balanced or Quality. Mixed means waiting clips have different speeds. Individual edits leave the current encode, other clips and folder defaults alone.
 
 **Watch folders** shows the number of waiting conversions affected by each rule. Check the assigned preset and speed in either Job queue view. Use the codec dropdown between preset and speed to choose AV1 or H.265. Changing any of these three settings updates that setting for all waiting conversions from the folder, including manually added clips, and for future arrivals. Running and completed clips stay unchanged. Recursive rules include subfolders, with the closest matching watch rule taking precedence.
 

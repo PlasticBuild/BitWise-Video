@@ -3933,11 +3933,87 @@ fn speed_scope() {
     assert!(d.jobs[2..].iter().all(|j| j.opt.speed == 1));
     assert!(d.jobs.iter().all(|j| j.opt.profile == 4));
 }
+fn edit_waiting_clip(d: &mut Data, idx: usize, key: &str, change: FolderChange) -> bool {
+    let Some(j) = d.jobs.get_mut(idx).filter(|j| waiting(j) && j.key == key) else {
+        return false;
+    };
+    match change {
+        FolderChange::Preset(index) => folder_preset(&mut j.opt, index),
+        FolderChange::Codec(codec) => {
+            if codec_family(j.opt.codec) != codec {
+                j.opt.codec = codec;
+            }
+        }
+        FolderChange::Speed(speed) => j.opt.speed = speed,
+    }
+    true
+}
+#[test]
+fn individual_queue_settings() {
+    let mut d = Data::default();
+    for key in ["a", "b"] {
+        d.jobs.push(Job {
+            key: key.into(),
+            status: "Queued".into(),
+            action: "Convert".into(),
+            opt: Opt {
+                codec: 1,
+                speed: 2,
+                profile: 1,
+                recycle: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    }
+    assert!(edit_waiting_clip(&mut d, 1, "b", FolderChange::Preset(4)));
+    assert!(edit_waiting_clip(&mut d, 1, "b", FolderChange::Codec(2)));
+    let mut d: Data = serde_json::from_slice(&serde_json::to_vec(&d).unwrap()).unwrap();
+    let a = &d.jobs[0].opt;
+    assert_eq!((a.profile, a.codec, a.speed), (1, 1, 2));
+    let b = &d.jobs[1].opt;
+    assert_eq!(
+        (b.profile, b.codec, b.speed, b.quality, b.rate, b.recycle),
+        (4, 2, 2, 88, 4400, true)
+    );
+    assert!(!edit_waiting_clip(&mut d, 0, "b", FolderChange::Codec(2)));
+    d.jobs[1].status = "Running".into();
+    assert!(!edit_waiting_clip(&mut d, 1, "b", FolderChange::Preset(2)));
+}
+unsafe fn clip_menu(h: HWND, idx: usize, preset: bool) {
+    let (key, profile, codec) = {
+        let s = state().lock().unwrap();
+        let Some(j) = s.d.jobs.get(idx).filter(|j| waiting(j)) else {
+            return;
+        };
+        (j.key.clone(), j.opt.profile, j.opt.codec)
+    };
+    let choice = if preset {
+        profile_popup(h, false, profile, None, true).map(FolderChange::Preset)
+    } else {
+        pick_codec(h, codec, "Codec for this clip").map(FolderChange::Codec)
+    };
+    if let Some(change) = choice {
+        let mut s = state().lock().unwrap();
+        if edit_waiting_clip(&mut s.d, idx, &key, change) {
+            save(&mut s);
+        }
+    }
+}
 unsafe fn choose_profile(
     h: HWND,
     footer: bool,
     current: usize,
     folder: Option<&str>,
+) -> Option<usize> {
+    profile_popup(h, footer, current, folder, false)
+}
+unsafe fn profile_popup(
+    h: HWND,
+    footer: bool,
+    current: usize,
+    folder: Option<&str>,
+    clip: bool,
 ) -> Option<usize> {
     let menu = CreatePopupMenu();
     if menu.is_null() {
@@ -3947,9 +4023,13 @@ unsafe fn choose_profile(
         menu,
         MF_DISABLED | MF_GRAYED,
         0,
-        w(&folder
-            .map(|p| format!("Folder preset • {}", name(p).replace("&", "&&")))
-            .unwrap_or_else(|| "Queue + new jobs • restarts active encode".into()))
+        w(&if clip {
+            "Preset for this clip".into()
+        } else {
+            folder
+                .map(|p| format!("Folder preset • {}", name(p).replace("&", "&&")))
+                .unwrap_or_else(|| "Queue + new jobs • restarts active encode".into())
+        })
         .as_ptr(),
     );
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -3985,7 +4065,11 @@ unsafe fn choose_profile(
         x: v.x + x * v.w / 1060,
         y: v.y + y * v.h / 690,
     };
-    ClientToScreen(h, &mut p);
+    if clip {
+        GetCursorPos(&mut p);
+    } else {
+        ClientToScreen(h, &mut p);
+    }
     let id = TrackPopupMenu(
         menu,
         TPM_RETURNCMD | TPM_NONOTIFY | if footer { TPM_BOTTOMALIGN } else { 0 },
@@ -4151,7 +4235,9 @@ unsafe fn click(h: HWND, id: i32) -> R<()> {
         141 => library::select(None),
         142 => library::recompress(h)?,
         151 => batch_codec_menu(h),
-        5_000_000.. => folder_codec_menu(h, (id - 5_000_000) as usize),
+        7_000_000.. => clip_menu(h, (id - 7_000_000) as usize, false),
+        6_000_000..=6_999_999 => clip_menu(h, (id - 6_000_000) as usize, true),
+        5_000_000..=5_999_999 => folder_codec_menu(h, (id - 5_000_000) as usize),
         149 | 150 | 3_000_000..=4_999_999 => speed_menu(h, id),
         2_000_000..=2_999_999 => library::select(Some((id - 2_000_000) as usize)),
         1_000_000.. => {
