@@ -177,3 +177,7 @@ Library displays completed video conversions from local history and opens the ou
 **Export** beside Mute saves a separate full-length copy of the playing file. Choose a new name and location. The app keeps the original file format, quality and audio tracks and never overwrites an existing file. Copies saved into a watched folder are excluded from automatic conversion.
 
 Add folder prompts for a preset for that batch. Watch folder stores its own preset for incoming clips. Change it from the dropdown on that folder’s row. Selecting a folder preset leaves the folder’s codec, audio and original-file handling unchanged.
+
+## License
+
+The [PlasticBuild Source-Available License 1.0](LICENSE) permits free personal and internal business use. You may share original or modified versions for free with corresponding source, attribution and the same license. Selling either version, including in a paid bundle, requires separate written permission. Third-party materials retain their own terms.

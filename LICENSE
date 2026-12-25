@@ -1,0 +1,48 @@
+PlasticBuild Source-Available License 1.0
+
+Copyright (c) 2026 PlasticBuild
+
+Scope
+This license covers the original software in this repository, including its
+source code and compiled forms (the Software). Third-party materials remain
+under their own terms. This license does not grant trademark rights.
+
+Permission
+Subject to the conditions below, each copyright holder grants you a
+worldwide, royalty-free, non-exclusive license to use, copy, study, modify
+and distribute the Software and derivatives of it.
+
+Restrictions
+Individuals and businesses may use and modify the Software internally
+free of charge, including in a for-profit business.
+
+Without separate written permission from the relevant copyright holders,
+you may not sell, rent, license for a fee, or otherwise require payment
+for copies of or access to the Software or any derivative. This includes
+paid downloads, paid subscriptions for access, and distribution as part
+of a paid bundle, even if the Software is not separately priced.
+
+You may charge for independent services such as support or customization
+if payment is not required to obtain or use the Software or a derivative.
+
+Sharing
+If you distribute the Software or a derivative, you must:
+- Provide it free of charge under this same license, with no additional
+  restrictions on the rights granted here.
+- Include this license and retain all copyright and attribution notices.
+- Clearly identify any changes you made and the date of the changes.
+- Supply the complete corresponding source for the version distributed,
+  including your modifications and scripts needed to build it, either with
+  the distribution or through a working link accessible free of charge to
+  every recipient. Private signing keys and credentials are excluded.
+
+These terms do not require publication of private modifications that you
+do not distribute. Other uses require separate written permission from
+the relevant copyright holders. All rights not granted are reserved.
+
+Warranty and liability
+The Software is provided as is, without warranties of any kind, including
+merchantability, fitness for a particular purpose or non-infringement.
+To the extent permitted by law, the copyright holders and contributors
+are not liable for claims, damages or other liability arising from use,
+distribution or inability to use the Software.
