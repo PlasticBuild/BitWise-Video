@@ -10,7 +10,7 @@ pub fn busy() -> bool {
     BUSY.load(SeqCst)
 }
 
-unsafe fn destination(h: HWND, source: &Path) -> R<Option<String>> {
+pub(super) unsafe fn destination(h: HWND, source: &Path) -> R<Option<String>> {
     use windows::{
         core::PCWSTR,
         Win32::{System::Com::*, UI::Shell::*},
@@ -27,7 +27,7 @@ unsafe fn destination(h: HWND, source: &Path) -> R<Option<String>> {
     dialog.SetOptions(
         FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR | FOS_NOREADONLYRETURN,
     )?;
-    dialog.SetTitle(PCWSTR(w("Export a copy of the full video").as_ptr()))?;
+    dialog.SetTitle(PCWSTR(w("Export video").as_ptr()))?;
     dialog.SetOkButtonLabel(PCWSTR(w("Export").as_ptr()))?;
     dialog.SetDefaultExtension(PCWSTR(w(extension).as_ptr()))?;
     dialog.SetFileName(PCWSTR(w(&format!("{stem} - Export.{extension}")).as_ptr()))?;

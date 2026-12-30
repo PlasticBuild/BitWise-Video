@@ -85,6 +85,9 @@ pub unsafe fn show(h: HWND, path: &str) {
     }
 }
 pub unsafe fn play(h: HWND, path: &str) -> R<()> {
+    play_from(h, path, 0)
+}
+pub unsafe fn play_from(h: HWND, path: &str, start: usize) -> R<()> {
     if !video_path(path) {
         return Err("Choose a local video file such as MP4, MKV or MOV.".into());
     }
@@ -97,7 +100,7 @@ pub unsafe fn play(h: HWND, path: &str) -> R<()> {
     cancel_hover(h);
     live::clear_hover(h);
     stop_transition(h);
-    library::open(h, path, cfg!(test))?;
+    library::open(h, path, cfg!(test), start)?;
     if PAGE == 7 {
         studio::unload()
     }
@@ -108,7 +111,7 @@ pub unsafe fn play(h: HWND, path: &str) -> R<()> {
 }
 #[cfg(test)]
 unsafe extern "system" fn test_host(h: HWND, m: u32, a: usize, b: isize) -> isize {
-    if matches!(m, WM_COPYDATA | SHOW_FILE | WM_KEYDOWN) {
+    if matches!(m, WM_COPYDATA | SHOW_FILE | WM_KEYDOWN | WM_XBUTTONUP) {
         return wnd(h, m, a, b);
     }
     DefWindowProcW(h, m, a, b)
@@ -153,8 +156,15 @@ fn open_in_running_window() {
         DispatchMessageW(&message);
         assert!(PAGE == 10 && library::PLAYING.load(SeqCst));
         assert!(!GetWindow(h, GW_CHILD).is_null());
-        SendMessageW(h, WM_KEYDOWN, 27, 0);
+        SendMessageW(h,WM_XBUTTONUP,(XBUTTON1 as usize)<<16,0);
         assert!(!library::PLAYING.load(SeqCst));
+        review::MODE.store(2,SeqCst);
+        live::TOP=155;
+        let loc=Location::current();
+        click(h,1).unwrap();
+        loc.remember();
+        SendMessageW(h,WM_XBUTTONUP,(XBUTTON1 as usize)<<16,0);
+        assert!(PAGE==10 && live::TOP==155 && review::MODE.load(SeqCst)==2);
         assert!(state().lock().unwrap().d.jobs.is_empty());
         DestroyWindow(h);
         UnregisterClassW(class.as_ptr(), inst);

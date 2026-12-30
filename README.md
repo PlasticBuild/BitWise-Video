@@ -50,10 +50,38 @@ A recording that looks great during a match can be expensive to keep forever. If
 
 </details>
 
+## Clip Review
+
+Open **Library → Clip Review** for ranked suggestions. **Picks** shows action candidates. **Quiet** flags mostly black, still, or apparently idle footage. Click **Info** for an in-app recap, original filename and event timeline. Select an event to start two seconds before the displayed time. Click the video to pause or resume. Double-click its left or right half to jump up to five seconds, stopping at intervening gold event markers. Mouse Back returns to the preceding view.
+
+With AI ratings and descriptions enabled, estimated kills earn 10 points each, multi-kill streaks add 6 per extra kill and other awards add 2 each. An escalating streak counts once. AI highlights and motion break ties. BitWise identifies the game from the filename first. Folder names are a fallback for generic filenames. For supported Battlefield and Call of Duty filenames, BitWise samples the magazine and crosshair at 24 fps for up to three minutes. A small local digit classifier tracks ammo drops. Detected hit-marker flashes are paired with recent shots. Estimates (~) can miss short bursts or confuse weapon swaps, replays, nonstandard HUD layouts and overlapping hit markers. A repeated game-reported percentage or labeled hit and shot totals can supply a fallback. A dash means no reliable figure. Accuracy is excluded from ranking.
+
+Overview aggregates reviewed library clips with analysis enabled, counting each output path once. Deaths require recognized English death or killcam text. Being downed alone does not count. Overall accuracy divides detected hits by measured shots, excluding game-reported percentages. These estimates are not account statistics. Overlapping recordings can show the same play twice.
+
+**Overview → Montage** and **Library → Montage** offer Mixed, Headshots, Kills, Multi-kills and Awards. Select a game and preview the proposed scenes. Each window includes three seconds before and two seconds after the event, merging overlaps in each recording. Export creates a separate 1080p60 H.264 MP4 with stereo AAC from the first audio track or silence. Choose a new filename outside watched folders. Your originals remain unchanged. **Actions** includes the folder, history, analysis and import shortcuts. With AI descriptions enabled, local Windows OCR checks central English kill notices and awards twice per second for up to three minutes. Kill estimates group overlapping medals and notices. They can miss quick alerts or include replay footage. No scoreboard or lifetime statistics are inferred. Click the thumbnail to play. No renaming, deleting or uploading.
+
+Use **Convert → Settings → Clip Review** or **Protection → Clip Review** for the global review and AI switches. The **Review** menu on a watched folder or inside a library folder overrides the default features for that folder and its descendants. The nearest override wins. Turn AI off globally to keep only motion analysis. Disabling a feature hides its results and stops new work for that feature. Existing suggestions remain in the local clip-review.json cache.
+
+Review runs behind conversions and respects pauses and game protection. It checks up to the first three minutes of completed library videos at three samples per second. The score measures motion and bursts, not gameplay skill. Optional local AI sees four images near the motion peak, without audio. It can mistake camera movement for action and miss quiet highlights. A temporary contact sheet is removed after analysis. Low-memory systems and RAM targets under 2560 MB skip AI.
+
+**Settings → AI review** lets you edit or reset the local prompt. To switch models, choose Model, then a trusted llama.cpp-compatible vision GGUF and its matching mmproj GGUF. Keep both files in place. Choose the built-in Qwen3-VL option to switch back. Results already saved are preserved. The model sees four stills and may misread a HUD or miss a play. Quiet is a suggestion. Clips you choose to remove can be restored from Library → 7-day bin before expiry.
+
+**Trim & Montage** in the sidebar opens both editing tools. Hover over the player timeline for a frame and timestamp. Gold markers show detected events. In Clip Review, choose Info → Awards to replay a possible medal. Other HUD includes notifications such as UAV and Equipment destroyed. These earn no award points. Headshots and multi-kills are separate categories.
+
+Lifetime size savings include the largest verified trim reduction per source from this build onward. The comparison measures smaller output files. The original still occupies disk space. The chart shows conversion history only.
+
+**Trim** in the player starts with the entire video selected. Seek and click In and Out, or use Suggest on a reviewed clip. Preview stops at Out. Save trimmed copy queues an H.264/AAC MP4 outside watched folders. Done closes the controls. The original stays in place.
+
+**Auto trim** is off by default. Enable it in Settings → AI review with motion scanning enabled. Newly analyzed clips under three minutes can produce a separate .bitwise-trim.mp4 next to the source. Review looks for sustained motion and detected events, leaves 2.5 seconds before and 3 seconds after, and only cuts edges of at least five seconds. No middle sections are removed. Commentary and subtle activity can be missed. Copies use additional storage and are excluded from watched-folder conversion.
+
+Home filters gameplay estimates and rotating highlights by game, or combines all games. Job queue shows the current review stage and upcoming reviews alongside conversions.
+
+Setup installs [llama.cpp CPU and Vulkan tools](https://github.com/ggml-org/llama.cpp/releases/tag/b13839) and [Qwen3-VL-2B-Instruct Q4_K_M with its Q8 projector](https://huggingface.co/Qwen/Qwen3-VL-2B-Instruct-GGUF/tree/52d6c8ffea26cc873ac5ad116f8631268d7eb503). Enable local AI in Settings. BitWise uses a compatible Vulkan device with at least 3 GB free and falls back to CPU. HUD detection uses Windows OCR and CPU processing. Review stays on your PC.
+
 ## Setup
 
 1. [Download BitWiseVideo.exe](https://github.com/PlasticBuild/BitWise-Video/releases/latest/download/BitWiseVideo.exe) on Windows 10 or 11 x64. Run it and confirm installation for your account. No administrator access is required. The executable does not carry a Windows Authenticode signature.
-2. Setup checks saved locations, common installation folders, Windows app registrations and PATH for compatible tools. If needed, it downloads [FFmpeg with VMAF](https://github.com/GyanD/codexffmpeg/releases/tag/9.1) and [VLC 3 x64](https://download.videolan.org/pub/videolan/vlc/3.0.23/win64/) over HTTPS, checks SHA-256 and extracts private copies alongside BitWise. Allow up to 185 MB of downloads. Setup uses Windows curl and tar. Your system player and file associations stay unchanged.
+2. Setup checks saved locations, common installation folders, Windows app registrations and PATH for compatible tools. If needed, it downloads [FFmpeg with VMAF](https://github.com/GyanD/codexffmpeg/releases/tag/9.1) and [VLC 3 x64](https://download.videolan.org/pub/videolan/vlc/3.0.23/win64/) over HTTPS, checks SHA-256 and extracts private copies alongside BitWise. Allow about 1.8 GB of downloads on a clean PC, including local AI. Setup checks file hashes and reuses matching files. Windows may ask for approval to install the Microsoft Visual C++ runtime if missing. Setup uses Windows curl and tar. Your system player and file associations stay unchanged.
 3. Launch from Setup, the Desktop or the Start menu. Start with **Keep original**. No account is required. Disable automatic GitHub checks in About if desired. App updates replace the executable only. Run the latest installer to refresh the private tools.
 4. The `.sig` file is for the built-in updater. You only need **BitWiseVideo.exe**.
 
@@ -178,6 +206,13 @@ Library displays completed video conversions from local history and opens the ou
 
 Add folder prompts for a preset for that batch. Watch folder stores its own preset for incoming clips. Change it from the dropdown on that folder’s row. Selecting a folder preset leaves the folder’s codec, audio and original-file handling unchanged.
 
+## Local clip review and editing
+
+**Trim & Montage** includes a quiet-parts tool with 1.5×, 2× and 4× speeds. It keeps detected action and recorded markers at normal speed with one second of padding on each side. Exports preserve the original and retime audio.
+
+**Settings → AI review → Reanalyze** refreshes eligible clips using the current model and prompt. Existing reviews remain visible while processing. Clip Review separates banner-confirmed awards from other HUD notices. Hover over the player timeline for a frame preview and event labels.
+
 ## License
+
 
 The [PlasticBuild Source-Available License 1.0](LICENSE) permits free personal and internal business use. You may share original or modified versions for free with corresponding source, attribution and the same license. Selling either version, including in a paid bundle, requires separate written permission. Third-party materials retain their own terms.

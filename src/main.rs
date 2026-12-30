@@ -216,6 +216,8 @@ impl Default for Opt {
 }
 #[derive(Serialize, Deserialize, Clone, Default)]
 struct Job {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    bin: Option<recovery::Entry>,
     path: String,
     key: String,
     action: String,
@@ -278,12 +280,19 @@ struct Data {
     hardware: String,
     #[serde(default)]
     list_view: bool,
+    #[serde(default)]
+    review_busy_cpu: bool,
+    #[serde(default)]
+    trims:HashMap<String,(u64,u64)>,
 }
 #[derive(Default)]
 struct State {
     d: Data,
+    reviewed: std::collections::HashSet<(usize,u64)>,
+    reviewing: Option<usize>,
     stage: String,
     hold: String,
+    cpu_only_hold: bool,
     active: Option<usize>,
     restart: bool,
     committing: bool,
@@ -298,8 +307,7 @@ static PAUSE: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
 static EXIT: AtomicBool = AtomicBool::new(false);
 static PID: AtomicU32 = AtomicU32::new(0);
-fn save(s: &mut State) {
-    let r = (|| -> R<()> {
+fn persist(s: &State) -> R<()> {
         let p = home().join("library.json");
         let t = p.with_extension("tmp");
         let mut f = fs::File::create(&t)?;
@@ -320,8 +328,9 @@ fn save(s: &mut State) {
             return Err(std::io::Error::last_os_error().into());
         }
         Ok(())
-    })();
-    if let Err(e) = r {
+}
+fn save(s:&mut State) {
+    if let Err(e) = persist(s) {
         s.error = e.to_string();
         PAUSE.store(true, SeqCst)
     }
@@ -329,15 +338,41 @@ fn save(s: &mut State) {
 fn stage(x: impl Into<String>) {
     state().lock().unwrap().stage = x.into()
 }
+fn cpu_hold(reason:&mut String,busy:f64,limit:u32)->bool {
+    if !reason.is_empty() || busy<limit as f64 {return false}
+    *reason=format!("CPU busy  {:.0}%",busy);
+    true
+}
+#[test]
+fn review_override_scope(){
+    let mut s=State::default();
+    s.cpu_only_hold=cpu_hold(&mut s.hold,80.,55);
+    assert!(review_held(&s));
+    s.d.review_busy_cpu=true;
+    assert!(!review_held(&s));
+    for guard in ["cod.exe running","Fullscreen application","GPU busy","Battery power","Low available memory","Load sensor unavailable"]{
+        s.hold=guard.into();
+        s.cpu_only_hold=cpu_hold(&mut s.hold,90.,55);
+        assert!(review_held(&s));
+        assert_eq!(s.hold,guard);
+    }
+}
+fn review_held(s:&State)->bool {
+    PAUSE.load(SeqCst) || (!s.hold.is_empty() && !(s.d.review_busy_cpu && s.cpu_only_hold))
+}
+fn media_blocked()->bool {
+    if !review::ACTIVE.load(SeqCst) {return blocked()}
+    review_held(&state().lock().unwrap())
+}
 fn blocked() -> bool {
     PAUSE.load(SeqCst) || !state().lock().unwrap().hold.is_empty()
 }
 fn wait() -> R<()> {
     loop {
-        if STOP.load(SeqCst) || EXIT.load(SeqCst) {
+        if STOP.load(SeqCst) || EXIT.load(SeqCst) || review::cancelled() {
             return Err("Stopped".into());
         }
-        if !blocked() {
+        if !media_blocked() {
             return Ok(());
         }
         thread::sleep(Duration::from_millis(250))
@@ -356,6 +391,8 @@ fn media_path(i: usize) -> Option<PathBuf> {
     dir.is_absolute().then_some(dir)
 }
 fn exe(i: u8) -> PathBuf {
+    if i == 3 { return review::runtime(); }
+    if i == 4 { return review::gpu_runtime(); }
     let n = ["ffmpeg.exe", "ffprobe.exe", "vmaf.exe"][i as usize];
     if let Some(dir) = media_path(0) {
         let file = dir.join(if i == 2 { "ffmpeg.exe" } else { n });
@@ -379,6 +416,9 @@ fn run(i: u8, args: &[&str]) -> R<String> {
     Ok(String::from_utf8_lossy(&run_bytes(i, args, false)?).into_owned())
 }
 fn run_bytes(i: u8, args: &[&str], black_scan: bool) -> R<Vec<u8>> {
+    run_media(i,args,black_scan,None)
+}
+fn run_media(i:u8,args:&[&str],black_scan:bool,reader:Option<fn(std::process::ChildStdout)->std::io::Result<Vec<u8>>>)->R<Vec<u8>>{
     wait()?;
     let mut cmd = Command::new(exe(i));
     cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
@@ -386,7 +426,7 @@ fn run_bytes(i: u8, args: &[&str], black_scan: bool) -> R<Vec<u8>> {
         .env("SVT_LOG", "1")
         .stderr(Stdio::piped())
         .stdout(Stdio::piped());
-    if i != 1 {
+    if i == 0 || i == 2 {
         cmd.args([
             "-nostdin",
             "-hide_banner",
@@ -410,6 +450,7 @@ fn run_bytes(i: u8, args: &[&str], black_scan: bool) -> R<Vec<u8>> {
     let mut out = p.stdout.take().unwrap();
     let mut err = p.stderr.take().unwrap();
     let a = thread::spawn(move || -> std::io::Result<Vec<u8>> {
+        if let Some(read)=reader {return read(out);}
         if black_scan {
             return black_frames::percentages(out);
         }
@@ -431,11 +472,15 @@ fn run_bytes(i: u8, args: &[&str], black_scan: bool) -> R<Vec<u8>> {
         if let Some(v) = p.try_wait()? {
             break v;
         }
-        if STOP.load(SeqCst) || EXIT.load(SeqCst) {
+        if STOP.load(SeqCst) || EXIT.load(SeqCst) || review::cancelled() {
             let _ = p.kill();
             break p.wait()?;
         }
-        let stop = blocked();
+        let stop = media_blocked();
+        if stop && i==4{
+            let _=p.kill();
+            break p.wait()?;
+        }
         if stop != suspended {
             let h = p.as_raw_handle();
             let r = unsafe {
@@ -763,7 +808,7 @@ fn attempt(j: &mut Job) -> R<()> {
     let game = matches!(o.profile, 1 | 2 | 7 | 8 | 9 | 10)
         || matches!(
             lab::classify(p),
-            "Call of Duty" | "Gameplay" | "Competitive FPS"
+            "Call of Duty" | "Warzone" | "Battlefield 6" | "Battlefield 2042" | "Battlefield" | "WARDOGS" | "Gameplay" | "Competitive FPS"
         );
     j.note += &format!(
         "{} • {:.2} fps • {} audio tracks\n",
@@ -1180,12 +1225,12 @@ fn queue(paths: Vec<String>, o: Opt, action: &str, source: Option<&str>) {
         };
         if tuned.profile == 0 && tuned.adaptive {
             match lab::classify(&p) {
-                "Call of Duty" | "Competitive FPS" => {
+                "Call of Duty" | "Warzone" | "Competitive FPS" => {
                     tuned.profile = 2;
                     tuned.quality = 95;
                     tuned.rate = 11000
                 }
-                "Gameplay" => {
+                "Gameplay" | "Battlefield 6" | "Battlefield" | "Battlefield 2042" | "WARDOGS" => {
                     tuned.profile = 1;
                     tuned.quality = 94;
                     tuned.rate = 8500
@@ -1265,18 +1310,38 @@ fn worker() {
             continue;
         }
         if !blocked() && now() > expiry {
+            recovery::expire();
             lab::release_old();
             expiry = now() + 3600;
-        }
-        if blocked() {
-            continue;
         }
         let (i, mut j) = {
             let mut s = state().lock().unwrap();
             if EXIT.load(SeqCst) || studio::TASK.load(SeqCst) {
                 continue;
             }
-            let Some(i) = s.d.jobs.iter().position(|j| j.status == "Queued") else {
+            if review_held(&s) {continue}
+            let reviews_only=!s.hold.is_empty();
+            if !reviews_only {
+                if let Some(job)=trim::take(){
+                    drop(s);
+                    trim::execute(job);
+                    continue;
+                }
+            }
+            if let Some(job)=if reviews_only {None}else{montage::take()}{
+                drop(s);
+                montage::execute(job);
+                continue;
+            }
+            let Some(i) = (if reviews_only {None}else{s.d.jobs.iter().position(|j| j.status == "Queued")}) else {
+                if let Some((path,seconds,flags))=review::next(&mut s){
+                    studio::TASK.store(true,SeqCst);
+                    STOP.store(false,SeqCst);
+                    review::ACTIVE.store(true,SeqCst);
+                    s.stage="Reviewing clip motion".into();
+                    drop(s);
+                    review::process_one(path,seconds,flags);
+                }
                 continue;
             };
             STOP.store(false, SeqCst);
@@ -1528,9 +1593,6 @@ unsafe fn monitor() {
             reason = "Checking system load".into();
             first = false
         }
-        if busy >= c as f64 {
-            reason = format!("CPU busy  {:.0}%", busy)
-        }
         if engines.values().any(|&v| v >= g as f64) {
             reason = "GPU busy".into()
         }
@@ -1571,7 +1633,9 @@ unsafe fn monitor() {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         let mut pe: PROCESSENTRY32W = zeroed();
         pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as _;
-        if Process32FirstW(snap, &mut pe) != 0 {
+        if Process32FirstW(snap, &mut pe) == 0 {
+            reason="Checking running games".into();
+        } else {
             loop {
                 let n = str16(&pe.szExeFile).to_lowercase();
                 if pe.th32ParentProcessID == own
@@ -1582,7 +1646,7 @@ unsafe fn monitor() {
                 if pe.th32ProcessID == front && n == "chatgpt.exe" {
                     fullscreen = false;
                 }
-                if block
+                if matches!(n.as_str(),"bf6.exe"|"bf2042.exe"|"wardogs.exe"|"cod.exe"|"cod25.exe"|"cod26.exe") || block
                     .split(',')
                     .any(|s| s.trim().trim_end_matches(".exe") == n.trim_end_matches(".exe"))
                 {
@@ -1609,13 +1673,18 @@ unsafe fn monitor() {
         if fullscreen && reason.is_empty() {
             reason = "Fullscreen application".into()
         }
+        let cpu_only_hold=cpu_hold(&mut reason,busy,c);
         if cfg!(debug_assertions) && std::env::args().any(|x| x == "--sensors") {
             let _ = fs::write(
                 "sensors.txt",
                 format!("{reason} / CPU {busy} / GPU {engines:?}"),
             );
         }
-        state().lock().unwrap().hold = reason;
+        {
+            let mut s=state().lock().unwrap();
+            s.cpu_only_hold=cpu_only_hold;
+            s.hold=reason;
+        }
         thread::sleep(Duration::from_secs(3));
     }
     PdhCloseQuery(query);
@@ -1631,6 +1700,14 @@ mod export;
 mod installer;
 mod lab;
 mod library;
+mod review;
+mod hud;
+mod gun;
+mod montage;
+mod popup;
+mod recovery;
+mod trim;
+mod seek;
 mod live;
 mod playback;
 mod studio;
@@ -1872,6 +1949,7 @@ fn main() {
     }
     set_budget(s.d.ram_mb);
     STATE.set(Arc::new(Mutex::new(s))).ok();
+    review::init();
     unsafe { ui() }
 }
 
@@ -2054,15 +2132,49 @@ thread_local! {static HITS:std::cell::RefCell<Vec<(i32,i32,i32,i32,i32)>>=Defaul
 fn hit(x: i32, y: i32, a: i32, b: i32, id: i32) {
     HITS.with(|m| m.borrow_mut().push((x, y, x + a, y + b, id)))
 }
+#[derive(PartialEq)]
+struct Location{
+    page:i32, settings:bool, folder:Option<String>, mode:u32, offset:usize,top:i32,
+}
+thread_local!{static HISTORY:std::cell::RefCell<Vec<Location>>=const{std::cell::RefCell::new(Vec::new())};}
+impl Location{
+    unsafe fn current()->Self{
+        Self{page:PAGE,settings:PAGE==1&&live::SETTINGS,folder:if PAGE==10{library::folder_path()}else{None},mode:if PAGE==10{review::MODE.load(SeqCst)}else{0},offset:OFFSET,top:live::TOP}
+    }
+    unsafe fn remember(self){
+        let now=Self::current();
+        if (self.page,self.settings,&self.folder,self.mode)==(now.page,now.settings,&now.folder,now.mode){return}
+        HISTORY.with(|s|{
+            let mut history=s.borrow_mut();
+            if history.len()==64{history.remove(0);}
+            history.push(self);
+        });
+    }
+}
+unsafe fn navigate_back(h:HWND){
+    if update::visible() || !EDIT.is_null(){return}
+    cancel_hover(h);
+    if library::PLAYING.load(SeqCst){let _=click(h,130);}
+    else if PAGE==0 && montage::OPEN.load(SeqCst){montage::OPEN.store(false,SeqCst);}
+    else if PAGE==10&&review::showing(){review::select(None);}
+    else if let Some(loc)=HISTORY.with(|s|s.borrow_mut().pop()){
+        let _=click(h,if loc.page==10{118}else if loc.page==11{168}else if loc.page==12{208}else{loc.page});
+        if loc.page==10{library::restore(loc.folder);review::MODE.store(loc.mode,SeqCst);}
+        live::SETTINGS=loc.settings;
+        live::TOP=loc.top;
+        OFFSET=loc.offset;
+    }
+    InvalidateRect(h,null(),0);
+}
 static mut PAGE: i32 = 0;
 static mut OFFSET: usize = 0;
 static mut EDIT: HWND = null_mut();
 static mut FIELD: i32 = 0;
 // MDL2 code points indexed by page, independent of the navigation order.
-const NAV_ICONS: [u16; 11] = [
-    0xe80f, 0xe768, 0xea37, 0xe8b7, 0xe81c, 0xea18, 0xe70f, 0xe8ab, 0xe713, 0xe946, 0xe8f1,
+const NAV_ICONS: [u16; 13] = [
+    0xe80f, 0xe768, 0xea37, 0xe8b7, 0xe81c, 0xea18, 0xe70f, 0xe8ab, 0xe713, 0xe946, 0xe8f1, 0xe713, 0xe8c6,
 ];
-const TABS: [&str; 11] = [
+const TABS: [&str; 13] = [
     "Overview",
     "Convert",
     "Job queue",
@@ -2071,9 +2183,11 @@ const TABS: [&str; 11] = [
     "Protection",
     "Studio",
     "Compare",
-    "Advanced",
-    "About",
+    "Settings",
+    "Settings",
     "Library",
+    "Settings",
+    "Trim & Montage",
 ];
 fn profile(o: &Opt) -> String {
     format!(
@@ -2095,7 +2209,7 @@ fn done(j: &Job) -> bool {
 }
 // The menu is pinned at the design width. A temporary opening is never persisted.
 static PEEK: AtomicBool = AtomicBool::new(false);
-const NAV: [usize; 11] = [0, 10, 1, 2, 3, 4, 6, 7, 8, 5, 9];
+const NAV: [usize; 11] = [0, 10, 12, 1, 2, 3, 4, 6, 7, 5, 8];
 const COMPACT_WIDTH: i64 = 940;
 fn narrow(px: i32, dpi: u32) -> bool {
     px as i64 * 96 < COMPACT_WIDTH * dpi.max(96) as i64
@@ -2375,9 +2489,9 @@ fn responsive_menu() {
     }
     let mut tabs = NAV;
     tabs.sort();
-    assert_eq!(tabs, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    assert_eq!(tabs, [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12]);
     assert_eq!(TABS[NAV[1]], "Library");
-    assert_eq!(TABS[NAV[10]], "About");
+    assert_eq!(TABS[NAV[10]], "Settings");
 }
 #[derive(Clone, Copy)]
 struct View {
@@ -2470,10 +2584,10 @@ unsafe fn position_editor(h: HWND) {
         v.x + x * v.w / 1060,
         v.y + y * v.h / 690,
         width * v.w / 1060,
-        32 * v.h / 690,
+        (if FIELD==166 {198}else{32}) * v.h / 690,
         1,
     );
-    let font = ui_font((17 * v.h / 690).max(10), false);
+    let font = ui_font(((if FIELD==166 {15}else{17}) * v.h / 690).max(10), false);
     if !font.is_null() {
         SendMessageW(EDIT, WM_SETFONT, font as usize, 1);
         if !EDIT_FONT.is_null() {
@@ -2509,7 +2623,10 @@ unsafe fn paint(h: HWND) {
     let pending = d.jobs.iter().filter(|j| j.status == "Queued").count();
     let (sx, sy, sw, sh) = (v.left, v.top, v.side, v.full_height);
     let (dx, dy) = (v.extra, v.tall);
-    c.text(238, 20, 580, 30, FG, TABS[PAGE as usize], true);
+    c.text(238, 20, 365+dx, 30, FG, if PAGE==0&&montage::OPEN.load(SeqCst){"Montage"}else{TABS[PAGE as usize]}, true);
+    if PAGE==10 && !library::PLAYING.load(SeqCst) && review::MODE.load(SeqCst)==0 {
+        c.text(380,32,300+dx,16,MINT,&library::folder_name(),true);
+    }
     c.text(
         239,
         64,
@@ -2517,30 +2634,48 @@ unsafe fn paint(h: HWND) {
         14,
         DIM,
         [
-            "Lifetime conversion totals on this computer",
+            if montage::OPEN.load(SeqCst){"Choose a game and event type. Export creates a separate file."}else{"Game filters affect stats and picks. Size savings compare file sizes, including trimmed copies."},
             if live::SETTINGS{"Presets update the batch. Other settings default to new jobs."}else{"Live source preview and encoding progress. Verification follows encoding."},
-            "Scroll through upcoming videos. Select the running clip to see live progress.",
+            "Conversions and local clip reviews. Clear waiting only removes waiting conversions.",
             "Changes apply to waiting conversions and new clips from this folder.",
             "Select an entry for verification results and comparison scores.",
             "Automatic pauses apply to manual and watched jobs.","Performance, recovery and library tools. Click a tile to change its setting or run a tool.","Original on the left, export on the right. Drag the divider to inspect the same frame.","Advanced controls apply to new jobs. Enter zero to disable a numeric override.","Version, software updates and Windows integration.",
-            if library::PLAYING.load(SeqCst){"Embedded VLC    •    Space to pause    •    M to mute    •    Esc to close"}else{"Open or drop a local video to play it here with VLC."},
+            if library::PLAYING.load(SeqCst)&&library::trimming(){""}else if library::PLAYING.load(SeqCst){"Hover to preview   •   Gold marks show events   •   Click video to pause   •   Double-click to skip 5s"}else if review::MODE.load(SeqCst)!=0 {""}else{"Open or drop a local video to play it here with VLC."},
+            "Configure local clip analysis. Game protection and manual pause always take priority.",
+            "Trim, speed up quiet parts or combine highlights. Originals stay in place.",
         ][PAGE as usize],
         false,
     );
+    if matches!(PAGE,8|9|11) {
+        for (x,id,title,page) in [(550,8,"Encoding",8),(713,168,"AI review",11),(876,9,"About",9)] {
+            c.button(x,24,149,title,PAGE==page,id);
+        }
+    }
     if PAGE == 1 {
         if live::SETTINGS {
+            c.button(453 + dx, 24, 157, "Clip Review", false, 158);
             c.button(622 + dx, 24, 155, "RAM settings", false, 48);
         }
         c.button(790 + dx, 24, 99, "Live", !live::SETTINGS, 113);
         c.button(899 + dx, 24, 127, "Settings", live::SETTINGS, 115);
     }
+    if PAGE==2 || (PAGE==10 && (1..=3).contains(&review::MODE.load(SeqCst)) && !review::showing() && !library::PLAYING.load(SeqCst)) {
+        review::override_button(&c,if PAGE==2 {764+dx}else{429+dx},24,d);
+    }
     if PAGE == 10 && !library::PLAYING.load(SeqCst) {
+        if review::MODE.load(SeqCst)==0 {c.button(700+dx,24,138,"Montage",false,207);}
         c.button(850 + dx, 24, 174, "Open video", true, 152);
     }
     if PAGE == 10 && library::PLAYING.load(SeqCst) {
         library::draw(&c, v)
+    } else if PAGE==10 && review::showing(){
+        review::draw_detail(&c,d,v)
     } else if PAGE == 2 || PAGE == 10 {
         live::queue_page(&c, &s, v)
+    } else if PAGE==12 {
+        trim::page(&c,d)
+    } else if PAGE == 11 {
+        review::preferences(&c,d,!EDIT.is_null() && FIELD==166)
     } else if PAGE == 9 {
         update::draw(&c)
     } else if PAGE == 1 && !live::SETTINGS {
@@ -2550,21 +2685,13 @@ unsafe fn paint(h: HWND) {
     } else if PAGE >= 6 {
         studio::draw(&c, d)
     } else if PAGE == 0 {
-        c.button(871 + dx, 23, 154, "+   New batch", true, 115);
-        live::chart(&c, h, d);
-        c.text(
-            240,
-            513 + dy,
-            789,
-            13,
-            DIM,
-            "Logical file sizes. Originals kept on disk or in the Recycle Bin still occupy space.",
-            false,
-        );
-        c.button(238, 548 + dy, 163, "+   Add videos", true, 10);
-        c.button(415, 548 + dy, 170, "Analyze codecs", false, 12);
-        c.button(599, 548 + dy, 160, "Watch folders", false, 3);
-        c.button(773, 548 + dy, 156, "View history", false, 4);
+        if montage::OPEN.load(SeqCst){montage::draw(&c,d,v)}else{
+            c.button(605+dx,23,115,"Actions  ▾",false,187);
+            c.button(730+dx,23,130,"Montage",false,180);
+            c.button(871 + dx, 23, 154, "+   New batch", true, 115);
+            live::chart(&c, h, d);
+            montage::home_row(&c,d,v);
+        }
     } else if PAGE == 1 {
         let labels = [
             "Preset",
@@ -2734,6 +2861,7 @@ unsafe fn paint(h: HWND) {
         c.text(239,483,788,15,FG,"Also pauses on battery and in fullscreen apps. Close or minimize to keep monitoring in the tray.",false);
         c.button(239, 536, 195, "Open local data", false, 45);
         c.button(450, 536, 190, "Windows startup", false, 125);
+        c.button(655, 536, 235, "Clip Review & local AI", false, 158);
     } else {
         let rules = PAGE == 3;
         let history = PAGE == 4;
@@ -2801,7 +2929,9 @@ unsafe fn paint(h: HWND) {
                     &format!("{} waiting", counts[i]),
                     true,
                 );
-                c.text(341, y + 25, 110, 13, DIM, &r.path, false);
+                c.rect(346,y+26,104,26,0x183745,10);
+                c.text(358,y+27,92,14,MINT,"Review ▾",true);
+                hit(346,y+26,104,26,9_000_000+i as i32);
                 c.button(
                     456,
                     y + 8,
@@ -2887,6 +3017,8 @@ unsafe fn paint(h: HWND) {
         s.error.clone()
     } else if PAUSE.load(SeqCst) {
         "Paused".into()
+    } else if s.reviewing.is_some() && !review_held(&s) {
+        s.stage.clone()
     } else if !s.hold.is_empty() {
         format!("On hold   /   {}", s.hold)
     } else if s.active.is_some() || studio::TASK.load(SeqCst) {
@@ -2970,6 +3102,7 @@ unsafe fn paint(h: HWND) {
         50,
     );
     c.button(921 + dx, 623 + dy, 91, "Skip", false, 51);
+    let (processing,detail,review_pct)=review::sidebar(&s,pending);
     drop(s);
     let rail = sw == 58;
     let amount = if rail { progress() } else { 1. };
@@ -3039,7 +3172,7 @@ unsafe fn paint(h: HWND) {
                 163,
                 12,
                 live::blend(DIM, MINT, live::amount(145)),
-                "LOCAL PROCESSING",
+                &processing,
                 true,
             );
             c.text(
@@ -3048,10 +3181,14 @@ unsafe fn paint(h: HWND) {
                 165,
                 14,
                 live::blend(FG, MINT, live::amount(145)),
-                &format!("{} waiting", pending),
+                &detail,
                 false,
             );
-            hit(sx + 12, sy + sh - 113, 178, 50, 145);
+            if let Some(p)=review_pct {
+                c.rect(sx+20,sy+sh-65,164,3,LINE,3);
+                if p>0 {c.rect(sx+20,sy+sh-65,164*p as i32/100,3,MINT,3);}
+            }
+            hit(sx + 12, sy + sh - 113, 178, 52, 145);
         }
         let footer = sx + if rail { 60 + shift } else { 20 };
         c.text(
@@ -3108,8 +3245,8 @@ unsafe fn paint(h: HWND) {
             } else {
                 87 + row as i32 * 45
             };
-        let on = PAGE == i as i32;
-        let id = if i == 10 { 118 } else { i as i32 };
+        let on = PAGE == i as i32 || i==8 && matches!(PAGE,9|11);
+        let id = if i == 10 { 118 } else if i==12 {208} else { i as i32 };
         let over = live::amount(id);
         if on {
             c.rect(sx + 6, y, sw - 12, 42, 0x1e393e, 14);
@@ -3221,14 +3358,18 @@ unsafe fn msg(h: HWND, t: &str, q: bool) -> bool {
     ) == IDYES
 }
 unsafe fn pick(h: HWND, folder: bool) -> R<Vec<String>> {
+    pick_named(h,folder,None)
+}
+unsafe fn pick_named(h:HWND,folder:bool,title:Option<&str>)->R<Vec<String>> {
     use windows::Win32::{System::Com::*, UI::Shell::*};
     let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+    if let Some(label)=title{dialog.SetTitle(windows::core::PCWSTR(w(label).as_ptr()))?;}
     dialog.SetOptions(
         FOS_FORCEFILESYSTEM
             | FOS_FILEMUSTEXIST
             | if folder {
                 FOS_PICKFOLDERS
-            } else {
+            } else if title.is_some() {FOS_PATHMUSTEXIST} else {
                 FOS_ALLOWMULTISELECT
             },
     )?;
@@ -3249,7 +3390,7 @@ unsafe fn edit(h: HWND, id: i32, val: &str) {
     create_editor(h, val);
 }
 fn editor_bounds(id: i32) -> (i32, i32, i32) {
-    if id >= 90 {
+    if id==166 {(258,305,747)} else if id >= 90 {
         (248, 144 + (id - 90) * 86, 710)
     } else if id < 40 {
         (248 + ((id - 20) % 3) * 266, 132 + ((id - 20) / 3) * 87, 232)
@@ -3267,7 +3408,7 @@ unsafe fn create_editor(h: HWND, val: &str) {
         WS_EX_CLIENTEDGE,
         w("EDIT").as_ptr(),
         w(val).as_ptr(),
-        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32,
+        WS_CHILD | WS_VISIBLE | if FIELD==166 {WS_VSCROLL | (ES_MULTILINE|ES_AUTOVSCROLL|ES_WANTRETURN) as u32} else {ES_AUTOHSCROLL as u32},
         x,
         y,
         width,
@@ -3279,18 +3420,26 @@ unsafe fn create_editor(h: HWND, val: &str) {
     );
     position_editor(h);
     SetFocus(EDIT);
-    SendMessageW(EDIT, 0xb1, 0, -1);
+    if FIELD==166 { SendMessageW(EDIT,0xc5,1600,0); } else { SendMessageW(EDIT, 0xb1, 0, -1); }
 }
 unsafe fn apply(h: HWND, cancel: bool) {
-    let mut text = [0; 1024];
-    GetWindowTextW(EDIT, text.as_mut_ptr(), 1024);
+    let mut text = [0; 1602];
+    GetWindowTextW(EDIT, text.as_mut_ptr(), text.len() as i32);
+    if FIELD==166 && !cancel {
+        if let Err(e)=review::save_prompt(&str16(&text)) {
+            msg(h,&e.to_string(),false);
+            SetFocus(EDIT);
+            return;
+        }
+    }
     DestroyWindow(EDIT);
     if !EDIT_FONT.is_null() {
         DeleteObject(EDIT_FONT);
         EDIT_FONT = null_mut();
     }
     EDIT = null_mut();
-    if cancel {
+    InvalidateRect(h,null(),0);
+    if cancel || FIELD==166 {
         return;
     }
     let t = str16(&text);
@@ -3851,8 +4000,8 @@ unsafe fn pick_codec(h: HWND, current: usize, title: &str) -> Option<usize> {
     }
     let mut p = POINT { x: 0, y: 0 };
     GetCursorPos(&mut p);
-    let choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, 0, h, null());
-    DestroyMenu(menu);
+    let choice = popup::show(menu, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, 0, h, null());
+    
     matches!(choice, 1 | 2).then_some(choice as usize)
 }
 unsafe fn speed_menu(h: HWND, id: i32) {
@@ -3903,8 +4052,8 @@ unsafe fn speed_menu(h: HWND, id: i32) {
     }
     let mut p = POINT { x: 0, y: 0 };
     GetCursorPos(&mut p);
-    let choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, 0, h, null());
-    DestroyMenu(menu);
+    let choice = popup::show(menu, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, 0, h, null());
+    
     if (1..=3).contains(&choice) {
         let mut s = state().lock().unwrap();
         if id == 150 {
@@ -4092,7 +4241,7 @@ unsafe fn profile_popup(
     } else {
         ClientToScreen(h, &mut p);
     }
-    let id = TrackPopupMenu(
+    let id = popup::show(
         menu,
         TPM_RETURNCMD | TPM_NONOTIFY | if footer { TPM_BOTTOMALIGN } else { 0 },
         p.x,
@@ -4101,7 +4250,7 @@ unsafe fn profile_popup(
         h,
         null(),
     );
-    DestroyMenu(menu);
+    
     (1..=PROFILES.len() as i32)
         .contains(&id)
         .then(|| id as usize - 1)
@@ -4227,6 +4376,7 @@ unsafe fn click(h: HWND, id: i32) -> R<()> {
         112 => live::TOP = 0,
         113 | 115 => {
             library::close();
+            montage::OPEN.store(false,SeqCst);
             live::SETTINGS = id == 115;
             PAGE = 1;
             SetTimer(h, 1, 500, None);
@@ -4249,13 +4399,65 @@ unsafe fn click(h: HWND, id: i32) -> R<()> {
             let running = state().lock().unwrap().active.is_some();
             click(h, if running { 1 } else { 2 })?;
         }
+        180..=194=>montage::action(h,id)?,
+        11_000_000.. => recovery::restore((id-11_000_000) as usize)?,
+        10_000_000.. => {
+            click(h,118)?;
+            review::MODE.store(1,SeqCst);
+            review::select(Some((id-10_000_000) as usize));
+        }
         130..=132 => {
             library::control(id, 0);
             if id == 130 {
+                if montage::OPEN.load(SeqCst){PAGE=0;}
                 SetTimer(h, 1, 500, None);
             }
         }
-        141 => library::select(None),
+        165 => {
+            let mut s=state().lock().unwrap();
+            s.d.review_busy_cpu=!s.d.review_busy_cpu;
+            save(&mut s);
+        }
+        166 => edit(h,166,&review::prompt_text().replace('\n',"\r\n")),
+        167 => review::save_prompt(review::DEFAULT_PROMPT)?,
+        169 => apply(h,false),
+        176 => apply(h,true),
+        163 => review::move_to_bin(h)?,
+        141 | 154..=157 => {
+            live::TOP=0;
+            library::select(None);
+            review::MODE.store(if id==141 {0}else{(id-153) as u32},SeqCst);
+        }
+        195..=200 => library::trim_control(h,id)?,
+        209 => {
+            if let Some(path)=pick_named(h,false,Some("Choose a video to trim"))?.into_iter().next(){
+                playback::play(h,&path)?;
+                library::begin_trim();
+            }
+        }
+        205 => review::choose_model(h)?,
+        206 => review::toggle_trim(h)?,
+        207 => {click(h,0)?;montage::action(h,180)?;}
+        210 => click(h,168)?,
+        211 => {click(h,118)?;click(h,154)?;}
+        212..=214 => review::filter_events(id-212),
+        215 => review::reanalyze(h)?,
+        216..=218 => trim::RATE.store((id-216) as u32,SeqCst),
+        219 => {
+            if let Some(path)=pick_named(h,false,Some("Choose a video to speed up quiet parts"))?.into_iter().next(){
+                trim::speed_up(h,path)?;
+            }
+        }
+        158 => review::settings(h,None)?,
+        159 => review::settings(h,library::folder_path())?,
+        9_000_000.. => {
+            let path=state().lock().unwrap().d.rules.get((id-9_000_000) as usize).ok_or("Folder unavailable")?.path.clone();
+            review::settings(h,Some(path))?;
+        }
+        8_000_000..=8_999_999 => review::select(Some((id-8_000_000) as usize)),
+        160 => review::select(None),
+        161 | 162 => review::page(id==162),
+        170..=175 => review::play_event(h,(id-170) as usize)?,
         142 => library::recompress(h)?,
         153 => library::export_current(h)?,
         152 => {
@@ -4284,13 +4486,16 @@ unsafe fn click(h: HWND, id: i32) -> R<()> {
             };
             playback::play(h, &path)?;
         }
-        0..=9 | 118 => {
+        0..=9 | 118 | 168 | 208 => {
             library::close();
-            let id = if id == 118 { 10 } else { id };
+            review::select(None);
+            montage::OPEN.store(false,SeqCst);
+            let id = if id == 118 { 10 } else if id==168 {11} else if id==208 {12} else { id };
             if id == 1 {
                 live::SETTINGS = false
             }
             if id == 10 {
+                review::MODE.store(0,SeqCst);
                 library::select(None);
             }
             if id == 2 || id == 10 {
@@ -4550,9 +4755,15 @@ unsafe fn click(h: HWND, id: i32) -> R<()> {
     }
     Ok(())
 }
+std::arch::global_asm!(include_str!(concat!(env!("OUT_DIR"), "/icon.s")));
+unsafe fn embedded_icon(size: i32) -> HICON {
+    LoadImageW(GetModuleHandleW(null()), 1usize as *const u16, IMAGE_ICON, size, size, LR_SHARED)
+}
 unsafe fn brand() -> HICON {
     static ICON: OnceLock<usize> = OnceLock::new();
     *ICON.get_or_init(|| {
+        let embedded = embedded_icon(GetSystemMetrics(SM_CXICON));
+        if !embedded.is_null() { return embedded as usize; }
         let file = std::env::current_exe()
             .unwrap()
             .with_file_name("BitWise.ico");
@@ -4595,6 +4806,8 @@ fn tray_text(s: &State, m: &live::Meter, paused: bool) -> String {
     let active = s.active.and_then(|i| s.d.jobs.get(i));
     let mut status = if paused {
         "Paused".to_string()
+    } else if s.reviewing.is_some() && !review_held(s) {
+        tip_part(&s.stage,39)
     } else if !s.hold.is_empty() {
         format!("Waiting · {}", tip_part(&s.hold, 23))
     } else if active.is_none() {
@@ -4706,6 +4919,17 @@ unsafe fn style_caption(h: HWND) {
 
 unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
     match m {
+        WM_CTLCOLOREDIT if FIELD==166 && !EDIT.is_null() && b as HWND==EDIT => {
+            let dc=a as HDC;
+            SetTextColor(dc,rgb(FG));
+            SetBkColor(dc,rgb(0x101d2d));
+            SetDCBrushColor(dc,rgb(0x101d2d));
+            return GetStockObject(DC_BRUSH) as isize
+        }
+        seek::READY=>{seek::ready(a);return 0;}
+        WM_TIMER if a==seek::TIMER=>{seek::track(h);return 0;}
+        WM_KILLFOCUS | WM_MOVE=>{seek::hide();return DefWindowProcW(h,m,a,b);}
+        WM_MEASUREITEM | WM_DRAWITEM if a == 0 && b != 0 && popup::paint(h,m,b) => return 1,
         export::FINISHED => {
             export::finished(h);
             return 0;
@@ -4746,6 +4970,9 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
         }
         WM_PAINT => paint(h),
         WM_ERASEBKGND => return 1,
+        WM_XBUTTONUP if a>>16==XBUTTON1 as usize=>{navigate_back(h);return 1;}
+        WM_APPCOMMAND if ((b>>16)&0xfff)==1=>{navigate_back(h);return 1;}
+        WM_TIMER if a==library::CLICK_TIMER=>{library::single(h);InvalidateRect(h,null(),0);}
         WM_TIMER if a == TRAY_TIMER => {
             live::tick_work(!blocked());
             tray(h, NIM_MODIFY);
@@ -4830,6 +5057,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
                 DestroyWindow(h);
             }
         }
+        WM_MOUSEWHEEL if PAGE==10 && review::showing()=>{}
         WM_MOUSEWHEEL if PAGE == 2 || (PAGE == 10 && !library::PLAYING.load(SeqCst)) => {
             let delta = ((a >> 16) as i16) as i32;
             live::TOP = (live::TOP - delta * (if live::LIST { 110 } else { 146 }) / 120)
@@ -4869,6 +5097,10 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
             }
             return 0;
         }
+        WM_KEYDOWN if PAGE==0 && montage::OPEN.load(SeqCst) && a==27 => {navigate_back(h);}
+        WM_KEYDOWN if PAGE==10 && review::showing() => {
+            if a==27{review::select(None);InvalidateRect(h,null(),0);}
+        }
         WM_KEYDOWN if PAGE == 2 || (PAGE == 10 && !library::PLAYING.load(SeqCst)) => {
             let inc = match a {
                 36 => -live::MAX,
@@ -4894,13 +5126,14 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
         WM_CAPTURECHANGED => live::DRAG = false,
         WM_LBUTTONUP => {
             cancel_hover(h);
+            if library::PLAYING.load(SeqCst)&&!update::visible()&&library::video_click(h,b){return 0;}
             if live::DRAG {
                 live::DRAG = false;
                 ReleaseCapture();
                 return 0;
             }
             let (x, y) = View::window(h).local(b as i16 as i32, (b >> 16) as i16 as i32);
-            if !EDIT.is_null() {
+            if !EDIT.is_null() && FIELD!=166 {
                 apply(h, false)
             }
             let id = HITS.with(|m| {
@@ -4910,6 +5143,9 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
                     .find(|&&(l, t, r, b, _)| x >= l && x < r && y >= t && y < b)
                     .map(|v| v.4)
             });
+            if !EDIT.is_null() && FIELD==166 && !matches!(id,Some(169|176)) {
+                if id==Some(167) {apply(h,true)} else { SetFocus(EDIT); return 0; }
+            }
             if id == Some(133) {
                 library::control(133, x);
                 InvalidateRect(h, null(), 0);
@@ -4919,6 +5155,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
                 studio::split(x)
             }
             if let Some(i) = id {
+                let loc=Location::current();
                 let before = (PAGE, live::SETTINGS, library::PLAYING.load(SeqCst));
                 if let Err(e) = click(h, i) {
                     msg(h, &e.to_string(), false);
@@ -4930,10 +5167,12 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
                 {
                     start_transition(h);
                 }
+                if !library::PLAYING.load(SeqCst){loc.remember();}
                 InvalidateRect(h, null(), 0);
             }
         }
         0x02a3 => {
+            seek::hide();
             leave_menu(h);
             live::HOVER = -1;
             InvalidateRect(h, null(), 0);
@@ -4962,7 +5201,8 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
                     MENU_ARMED.store(false, SeqCst);
                 }
             }
-            let (mx, my) = View::window(h).local(b as i16 as i32, (b >> 16) as i16 as i32);
+            let (mx,my)=(x,y);
+            if library::PLAYING.load(SeqCst){seek::track(h);}
             if live::DRAG {
                 live::scroll(my);
                 InvalidateRect(h, null(), 0);
@@ -4991,6 +5231,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
             }
         }
         WM_SHOWWINDOW if a == 0 => {
+            seek::hide();
             live::clear_hover(h);
             return DefWindowProcW(h, m, a, b);
         }
@@ -5005,6 +5246,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
             ShowWindow(h, SW_HIDE);
         }
         WM_SIZE => {
+            seek::hide();
             cancel_hover(h);
             cancel_leave(h);
             live::clear_hover(h);
@@ -5032,7 +5274,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
                     let mut pt: POINT = zeroed();
                     GetCursorPos(&mut pt);
                     SetForegroundWindow(h);
-                    let choice = TrackPopupMenu(
+                    let choice = popup::show(
                         menu,
                         TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
                         pt.x,
@@ -5041,7 +5283,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, a: usize, b: isize) -> isize {
                         h,
                         null(),
                     );
-                    DestroyMenu(menu);
+                    
                     PostMessageW(h, WM_NULL, 0, 0);
                     choice
                 }
@@ -5147,6 +5389,9 @@ unsafe fn ui() {
     if h.is_null() {
         return;
     }
+    SendMessageW(h, WM_SETICON, ICON_BIG as usize, brand() as isize);
+    let small = embedded_icon(GetSystemMetrics(SM_CXSMICON));
+    SendMessageW(h, WM_SETICON, ICON_SMALL as usize, if small.is_null() { brand() } else { small } as isize);
     style_caption(h);
     live::LIST = state().lock().unwrap().d.list_view;
 
@@ -5188,7 +5433,7 @@ unsafe fn ui() {
     thread::spawn(watch);
     let mut m = zeroed();
     while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
-        if !EDIT.is_null() && m.message == WM_KEYDOWN && matches!(m.wParam, 13 | 27) {
+        if !EDIT.is_null() && m.message == WM_KEYDOWN && (m.wParam==27 || m.wParam==13 && FIELD!=166) {
             apply(h, m.wParam == 27);
             continue;
         }

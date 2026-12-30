@@ -1,5 +1,76 @@
 use super::*;
+pub fn game_title(p: &str) -> Option<&'static str> {
+    let file = name(p);
+    if let Some(title) = known_game(&file) {
+        return Some(title);
+    }
+    if file.contains("__") || category(&file) != "General" {
+        return None;
+    }
+    Path::new(p)
+        .ancestors()
+        .skip(1)
+        .filter_map(|a| a.file_name()?.to_str())
+        .find_map(known_game)
+}
+fn known_game(label: &str) -> Option<&'static str> {
+    let lower = label.to_ascii_lowercase();
+    let id = lower
+        .split("__")
+        .next()?
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>();
+    if id.contains("battlefield6") || id.starts_with("bf6") {
+        Some("Battlefield 6")
+    } else if id.contains("battlefield2042") {
+        Some("Battlefield 2042")
+    } else if id.contains("battlefield") {
+        Some("Battlefield")
+    } else if id.contains("warzone") {
+        Some("Warzone")
+    } else if id.contains("callofduty")
+        || id.contains("modernwarfare")
+        || id.contains("blackops")
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|s| s == "cod")
+    {
+        Some("Call of Duty")
+    } else if id.contains("wardogs") {
+        Some("WARDOGS")
+    } else {
+        None
+    }
+}
 pub fn classify(p: &str) -> &'static str {
+    let file = name(p);
+    if let Some(game) = known_game(&file) {
+        return game;
+    }
+    let kind = category(&file);
+    if kind != "General" {
+        return kind;
+    }
+    if file.contains("__") {
+        return "Gameplay";
+    }
+    for parent in Path::new(p)
+        .ancestors()
+        .skip(1)
+        .filter_map(|a| a.file_name()?.to_str())
+    {
+        if let Some(game) = known_game(parent) {
+            return game;
+        }
+        let kind = category(parent);
+        if kind != "General" {
+            return kind;
+        }
+    }
+    "General"
+}
+fn category(p: &str) -> &'static str {
     let l = p.to_lowercase().replace(['-', '_'], " ");
     for (keys, kind) in [
         (
@@ -617,7 +688,16 @@ mod tests {
     #[test]
     fn actual_names() {
         assert_eq!(classify("Call-of-Duty__example.mp4"), "Call of Duty");
-        assert_eq!(classify("holiday.MOV"), "General")
+        assert_eq!(classify("holiday.MOV"), "General");
+        let bf = r"C:\Videos\Call of Duty\Battlefield™-6__2026-12-28__00-34-17.mp4";
+        assert_eq!(classify(bf), "Battlefield 6");
+        assert_eq!(gun::profile(bf), Some(true));
+        assert_eq!(
+            classify(r"C:\Battlefield 6\Call-of-Duty__example.mp4"),
+            "Call of Duty"
+        );
+        assert_eq!(classify(r"C:\Call of Duty\WARDOGS__example.mp4"), "WARDOGS");
+        assert_eq!(classify(r"C:\Call of Duty\clip.mp4"), "Call of Duty");
     }
     #[test]
     fn offsets() {

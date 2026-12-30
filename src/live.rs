@@ -433,9 +433,13 @@ fn cancelled(token: Instant) -> bool {
     })
 }
 // Use a private child handle so a seek can never interrupt the conversion PID.
-fn run_preview(
+fn run_preview(cmd:Command,token:Instant,read:impl FnOnce(std::process::ChildStdout)+Send+'static) {
+    run_decode(cmd,token,||cancelled(token),read)
+}
+pub fn run_decode(
     mut cmd: Command,
     token: Instant,
+    stale: impl Fn()->bool,
     read: impl FnOnce(std::process::ChildStdout) + Send + 'static,
 ) {
     let Ok(mut child) = cmd
@@ -450,7 +454,7 @@ fn run_preview(
     let pipe = child.stdout.take().unwrap();
     let reader = thread::spawn(move || read(pipe));
     while !matches!(child.try_wait(), Ok(Some(_))) {
-        if cancelled(token) || token.elapsed() > Duration::from_secs(8) {
+        if stale() || token.elapsed() > Duration::from_secs(8) {
             let _ = child.kill();
             let _ = child.wait();
             break;
@@ -1143,44 +1147,100 @@ pub unsafe fn scroll(y: i32) {
         .round()
         .clamp(0., MAX as f64) as i32
 }
+unsafe fn review_stats(c:&Canvas,x:i32,y:i32,width:i32,stats:hud::Stats){
+    c.rect(x,y,width,42,0x091725,9);
+    for (i,(label,value)) in stats.columns().iter().enumerate(){
+        let left=x+width*i as i32/4;
+        let right=x+width*(i as i32+1)/4;
+        if i>0 {c.rect(left,y+8,1,26,LINE,0);}
+        for (offset,size,color,text) in [(1,14,if i==3{MINT}else{FG},value.as_str()),(21,12,DIM,*label)]{
+            let font=ui_font(size,offset==1);
+            let old=SelectObject(c.dc,font);
+            SetTextColor(c.dc,rgb(color));
+            let mut rect=RECT{left,top:y+offset,right,bottom:y+offset+19};
+            DrawTextW(c.dc,w(text).as_mut_ptr(),-1,&mut rect,DT_CENTER|DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX);
+            SelectObject(c.dc,old);
+            DeleteObject(font);
+        }
+    }
+}
 pub unsafe fn queue_page(c: &Canvas, s: &State, view: View) {
     let dx = view.extra;
     SPAN = 438 + view.tall;
     let end = 154 + SPAN;
     let library = PAGE == 10;
-    if library && library::folders(c, &s.d, view) {
+    let mode = if library { review::MODE.load(SeqCst) } else { 0 };
+    if library && mode==0 && library::folders(c, &s.d, view) {
         return;
     }
+    let bin=mode==4;
+    let cfg = (mode!=0 && !bin).then(review::snapshot);
+    let marks = (mode!=0 && !bin).then(||review::results().lock().unwrap());
+    let mut scores = HashMap::new();
+    let (mut total,mut done,mut failed)=(0,0,0);
     let mut v: Vec<_> =
         s.d.jobs
             .iter()
             .enumerate()
-            .filter(|(_, j)| {
-                if library {
+            .filter(|(idx, j)| {
+                if bin {return recovery::visible(j)}
+                if let (Some(cfg),Some(map))=(&cfg,&marks) {
+                    if !library::included(j){return false}
+                    let f=cfg.flags(&j.output);
+                    if f==0{return false}
+                    total+=1;
+                    let Some(m)=map.get(&j.output) else{return false};
+                    if m.reason=="Unavailable"{failed+=1;}else{done+=1;}
+                    let points=m.points(f);
+                    scores.insert(*idx,(points,f,m));
+                    mode==1 || mode==2 && points>=45 || mode==3 && m.low(f)
+                } else if library {
                     library::included(j) && library::selected(j)
                 } else {
                     matches!(&*j.status, "Queued" | "Running")
                 }
             })
             .collect();
-    if library {
+    if bin {
+        v.sort_by_key(|(_,j)|recovery::deadline(j));
+    } else if mode!=0 {
+        v.sort_by_key(|(idx,j)|std::cmp::Reverse((scores[idx].0,j.time)));
+    } else if library {
         v.sort_by_key(|(_, j)| std::cmp::Reverse(j.time));
     } else {
         v.sort_by_key(|(_, j)| j.status != "Running");
     }
+    let conversions=v.len();
+    if !library {
+        let reviews=review::queue(s);
+        v.extend(reviews.iter().map(|&i|(i,&s.d.jobs[i])));
+        if let Some(i)=s.reviewing {
+            if let Some(pos)=v.iter().position(|(idx,_)|*idx==i) {v[..=pos].rotate_right(1);}
+        }
+    }
     let n = v.len();
+    let count=format!("{conversions} convert  •  {} review",n-conversions);
     if library {
         c.button(238, 103, 119, "‹  Folders", false, 141);
+        if bin {
+            c.text(238,62,780+dx,15,DIM,"7-day bin   •   Clips stay on disk until permanent removal after seven days when idle.",false);
+            c.button(367,103,146,"Clip Review",false,154);
+            c.text(533,109,211+dx,14,MINT,&format!("{n} recoverable"),true);
+        } else if mode!=0 {
+            review::header(c,dx,mode,done,total,failed,review_held(s)||s.active.is_some());
+        } else {
         c.button(367, 103, 158, "Recompress  ▾", false, 142);
+        c.button(612 + dx,103,139,"Review ▾",false,159);
         c.text(
             540,
             108,
-            215 + dx,
+            70 + dx,
             15,
             MINT,
-            &format!("{n}   •   {}", library::folder_name()),
+            &format!("{n} clips"),
             true,
         );
+        }
     } else {
         c.button(238, 103, 143, "+  Add videos", true, 10);
         c.button(393, 103, 145, "Clear waiting", false, 18);
@@ -1196,17 +1256,19 @@ pub unsafe fn queue_page(c: &Canvas, s: &State, view: View) {
                 false,
                 149,
             );
-            c.text(440, 32, 200, 14, DIM, &format!("{n} in queue"), false);
+            c.text(440, 32, 200, 14, DIM, &count, false);
         } else {
-            c.text(555, 110, 180, 14, DIM, &format!("{n} in queue"), false);
+            c.text(555, 110, 180, 14, DIM, &count, false);
         }
     }
     c.button(763 + dx, 103, 90, "Top", false, 112);
-    c.button(865 + dx, 103, 76, "Grid", !LIST, 110);
-    c.button(950 + dx, 103, 74, "List", LIST, 111);
-    let columns = if LIST { 1 } else { (774 + dx) / 258 };
+    if !bin {
+        c.button(865 + dx, 103, 76, "Grid", !LIST, 110);
+        c.button(950 + dx, 103, 74, "List", LIST, 111);
+    }
+    let columns = if LIST || bin { 1 } else { (774 + dx) / 258 };
     let stride = (774 + dx) / columns;
-    let pitch = if LIST { 55 } else { 219 };
+    let pitch = if bin {76} else if LIST { 55 } else { 219 };
     let rows = (n as i32 + columns - 1) / columns;
     MAX = (rows * pitch - SPAN).max(0);
     TOP = TOP.clamp(0, MAX);
@@ -1217,7 +1279,9 @@ pub unsafe fn queue_page(c: &Canvas, s: &State, view: View) {
             690,
             20,
             DIM,
-            if library {
+            if bin {"The 7-day bin is empty."} else if mode!=0 {
+                if total==0 {"Use Settings to enable review for your library."}else{"No matching clips yet. Review runs when idle."}
+            } else if library {
                 "Completed video conversions will appear here."
             } else {
                 "No waiting jobs. Add videos to begin."
@@ -1237,7 +1301,19 @@ pub unsafe fn queue_page(c: &Canvas, s: &State, view: View) {
         let width = stride - 12;
         let height = pitch - 10;
         let mut item;
-        let j = if library {
+        if bin {
+            c.rect(x,y,width,height,PANEL,14);
+            c.text(x+14,y+6,width-155,15,FG,&name(&j.output),true);
+            c.text(x+14,y+33,width-155,13,DIM,&recovery::remaining(j),false);
+            if y>=154 && y+height<=end {
+                c.button(x+width-122,y+13,110,"Restore",true,11_000_000+*idx as i32);
+            }
+            continue;
+        }
+        let review_job = !library && library::included(j);
+        let scanning = review_job && s.reviewing == Some(*idx);
+        let detail = if scanning {s.stage.as_str()} else if s.d.review_busy_cpu {"Waiting for review"} else {"Waiting for idle review"};
+        let j = if library || review_job {
             item = (**j).clone();
             item.path = item.output.clone();
             item.key = format!("library:{}:{}", item.time, item.output);
@@ -1245,7 +1321,7 @@ pub unsafe fn queue_page(c: &Canvas, s: &State, view: View) {
         } else {
             *j
         };
-        let active = j.status == "Running";
+        let active = scanning || j.status == "Running";
         let col = if active { 0x123337 } else { PANEL };
         c.rect(x, y, width, height, col, 20);
         let mut title = name(&j.path);
@@ -1255,7 +1331,13 @@ pub unsafe fn queue_page(c: &Canvas, s: &State, view: View) {
                 .replace(".mp4", "")
                 .replace("__", "   ·   ")
         }
-        let status = if library {
+        let mark=scores.get(idx);
+        let stats=mark.and_then(|(_,f,m)|m.stats(*f));
+        let summary=mark.map(|(_,f,m)|m.label(*f)).unwrap_or_default();
+        if let Some((_,f,m))=mark {if f&2!=0 && !m.title.is_empty(){title=m.title.clone();}}
+        let status = if review_job {
+            if scanning {"Analyzing".into()} else {"Review".into()}
+        } else if library {
             format!("▶  {}", stamp(j.seconds))
         } else if active {
             let m = meter().lock().unwrap();
@@ -1274,13 +1356,19 @@ pub unsafe fn queue_page(c: &Canvas, s: &State, view: View) {
             c.text(
                 x + 85,
                 y + 10,
-                if waiting(j) { 212 } else { 431 } + dx,
+                if waiting(j) { 212 } else if mode!=0 || review_job {325} else { 431 } + dx,
                 15,
                 FG,
-                &name(&j.path),
+                &title,
                 true,
             );
-            if !waiting(j) {
+            if let Some(stats)=stats{
+                review_stats(c,x+426+dx,y+1,245,stats);
+            } else if mode!=0 {
+                c.text(x+426+dx,y+11,245,13,MINT,&summary,false);
+            } else if review_job {
+                c.text(x+421+dx,y+11,211,13,MINT,detail,false);
+            } else if !waiting(j) {
                 c.text(
                     x + 532 + dx,
                     y + 11,
@@ -1301,7 +1389,7 @@ pub unsafe fn queue_page(c: &Canvas, s: &State, view: View) {
                 119,
                 14,
                 if active { MINT } else { DIM },
-                &status,
+                if mode!=0 {""}else{&status},
                 true,
             );
         } else {
@@ -1323,7 +1411,10 @@ pub unsafe fn queue_page(c: &Canvas, s: &State, view: View) {
                 &status,
                 true,
             );
-            if active {
+            if let Some(stats)=stats{
+                review_stats(c,x+10,y+92,width-20,stats);
+            }
+            if active && !scanning {
                 let m = meter().lock().unwrap();
                 let end = percent(&m) * (width - 14) / 100;
                 if end > 0 {
@@ -1332,12 +1423,8 @@ pub unsafe fn queue_page(c: &Canvas, s: &State, view: View) {
             }
             c.text(x + 13, y + 143, width - 27, 15, FG, &title, true);
             if !waiting(j) {
-                let label = if lab::classify(&j.path) == "Call of Duty" {
-                    "Call of Duty"
-                } else {
-                    PROFILES[j.opt.profile]
-                };
-                let info = if library {
+                let label=lab::game_title(&j.path).unwrap_or(PROFILES[j.opt.profile]);
+                let info = if review_job {detail.to_owned()} else if mode!=0 {summary} else if library {
                     format!("{}  •  {}  •  {}", label, j.codec, size(j.after))
                 } else {
                     format!(
@@ -1356,7 +1443,7 @@ pub unsafe fn queue_page(c: &Canvas, s: &State, view: View) {
                 top,
                 width,
                 bottom - top,
-                if library {
+                if library || review_job {
                     1_000_000 + *idx as i32
                 } else if active {
                     113
@@ -1364,6 +1451,15 @@ pub unsafe fn queue_page(c: &Canvas, s: &State, view: View) {
                     30000 + *idx as i32
                 },
             );
+            if mode!=0 {
+                let bx=x+width-74;
+                let by=y+if LIST {7}else{14};
+                c.rect(bx,by,61,29,0x102639,12);
+                c.text(bx+12,by+3,48,14,MINT,"Info",true);
+                if (by+29).min(bottom)>by.max(top){
+                    hit(bx,by.max(top),61,(by+29).min(bottom)-by.max(top),8_000_000+*idx as i32);
+                }
+            }
             if !library && waiting(j) {
                 let dropdown = |a: i32, b: i32, w: i32, id: i32, label: &str| {
                     let t = b.max(top);
@@ -1751,38 +1847,40 @@ pub unsafe fn chart(c: &Canvas, h: HWND, d: &Data) {
     let points = totals(d);
     let n = points.len() - 1;
     let (before, after) = points[n];
-    let saved = before.saturating_sub(after);
+    let (extra,trimmed)=trim::totals(d);
+    let saved=before.saturating_sub(after).saturating_add(trimmed);
     let v = View::window(h);
     let (dx, dy) = (v.extra, v.tall);
     let top = nice(before as f64 / 1e9 * 1.055);
-    c.rect(238, 100, 385 + dx / 2, 110, 0x123337, 23);
-    c.rect(635 + dx / 2, 100, 188 + dx / 4, 110, PANEL, 23);
+    c.rect(238, 100, 385 + dx / 2, 83, 0x123337, 23);
+    c.rect(635 + dx / 2, 100, 188 + dx / 4, 83, PANEL, 23);
     c.rect(
         835 + dx / 2 + dx / 4,
         100,
         190 + dx - dx / 2 - dx / 4,
-        110,
+        83,
         PANEL,
         23,
     );
-    c.text(259, 112, 330, 13, MINT, "LIFETIME SIZE SAVINGS", true);
-    c.text(257, 142, 235, 35, FG, &size(saved), true);
+    c.text(259, 104, 330, 13, MINT, "LIFETIME SIZE SAVINGS", true);
+    c.text(257, 130, 235, 35, FG, &size(saved), true);
+    if trimmed>0 {c.text(466,109,146+dx/2,13,MINT,&format!("Trims  +{}",size(trimmed)),true);}
     c.text(
         488,
-        152,
+        139,
         126,
         16,
         MINT,
-        &format!("{:.1}% less", saved as f64 * 100. / before.max(1) as f64),
+        &format!("{:.1}% less", saved as f64 * 100. / before.saturating_add(extra).max(1) as f64),
         true,
     );
-    c.text(651 + dx / 2, 112, 165, 13, DIM, "CONVERTED", true);
-    c.text(651 + dx / 2, 144, 160, 31, FG, &n.to_string(), true);
+    c.text(651 + dx / 2, 104, 165, 13, DIM, "CONVERTED", true);
+    c.text(651 + dx / 2, 131, 160, 31, FG, &n.to_string(), true);
     let secs: f64 = d.jobs.iter().filter(|x| done(x)).map(|x| x.seconds).sum();
-    c.text(853 + dx / 2 + dx / 4, 112, 150, 13, DIM, "FOOTAGE", true);
+    c.text(853 + dx / 2 + dx / 4, 104, 150, 13, DIM, "FOOTAGE", true);
     c.text(
         851 + dx / 2 + dx / 4,
-        144,
+        131,
         162,
         30,
         FG,
@@ -1793,16 +1891,16 @@ pub unsafe fn chart(c: &Canvas, h: HWND, d: &Data) {
         },
         true,
     );
-    c.rect(238, 222, 787 + dx, 288 + dy, PANEL, 24);
-    c.text(257, 234, 231, 18, FG, "Cumulative size", true);
+    c.rect(238, 279, 787 + dx, 231 + dy, PANEL, 24);
+    c.text(257, 289, 231, 18, FG, "Conversion history", true);
     for (x, color, label, num) in [
         (508, RED, "Original", before),
         (747, BLUE, "Converted", after),
     ] {
-        c.rect(x, 247, 19, 4, color, 4);
+        c.rect(x, 302, 19, 4, color, 4);
         c.text(
             x + 26,
-            237,
+            292,
             203,
             14,
             FG,
@@ -1810,7 +1908,7 @@ pub unsafe fn chart(c: &Canvas, h: HWND, d: &Data) {
             true,
         )
     }
-    let (l, t, width, height) = (317, 286, 671 + dx, 161 + dy);
+    let (l, t, width, height) = (317, 340, 671 + dx, 107 + dy);
     let bottom = t + height;
     // Rasterize at the physical viewport size. Hover changes only the overlay.
     let mut extent = [
@@ -1898,7 +1996,7 @@ pub unsafe fn chart(c: &Canvas, h: HWND, d: &Data) {
 
         RestoreDC(c.dc, saved);
     });
-    c.text(258, 257, 54, 12, DIM, "GB", true);
+    c.text(258, 311, 54, 12, DIM, "GB", true);
     for i in 0..5 {
         c.text(
             258,
@@ -1966,8 +2064,8 @@ pub unsafe fn chart(c: &Canvas, h: HWND, d: &Data) {
     }
     if hovering {
         let tx = if x > 756 + dx { x - 222 } else { x + 12 };
-        c.rect(tx, 296, 208, 128, PANEL, 17);
-        c.text(tx + 13, 303, 183, 15, FG, &format!("{k} videos"), true);
+        c.rect(tx, 328, 208, 128, PANEL, 17);
+        c.text(tx + 13, 335, 183, 15, FG, &format!("{k} videos"), true);
         for (i, (label, val, col)) in [
             ("Original", points[k].0, RED),
             ("Converted", points[k].1, BLUE),
@@ -1978,7 +2076,7 @@ pub unsafe fn chart(c: &Canvas, h: HWND, d: &Data) {
         {
             c.text(
                 tx + 13,
-                332 + i as i32 * 27,
+                364 + i as i32 * 27,
                 183,
                 14,
                 *col,
